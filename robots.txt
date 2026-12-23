@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://narwalindustries.github.io/Infinite-Audio-Labs/sitemap.xml
+Sitemap: https://narwal-software-solutions.github.io/Infinite-Audio-Labs/sitemap.xml

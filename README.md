@@ -7,9 +7,9 @@
 <p align="center">
   <strong>Studio-Grade Browser DSP Audio Engine &mdash; Speed, Pitch, Beat/Vocal Matrix, Velvet Sub-Bass, Spatial Reverb &amp; Mastering</strong>
   <br />
-  <sub>Engineered &amp; Owned by <strong>Narwal Software Solutions</strong> (<strong>Narwal Industries</strong>)</sub>
+  <sub>Engineered &amp; Owned by <strong>Narwal Software Solutions</strong></sub>
   <br /><br />
-  <a href="https://narwalindustries.github.io/Infinite-Audio-Labs/" target="_blank" rel="noopener noreferrer">
+  <a href="https://narwal-software-solutions.github.io/Infinite-Audio-Labs/" target="_blank" rel="noopener noreferrer">
     <img src="https://img.shields.io/badge/Live%20Preview-Open%20Infinite%20Audio%20Labs-2563EB?style=for-the-badge" alt="Live Preview - Infinite Audio Labs" />
   </a>
 </p>
