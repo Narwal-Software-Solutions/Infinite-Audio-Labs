@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="google-site-verification" content="mEudI-KozhERyBUKjuwlWR8CKtN9yN3Cm6LBlyINedY" />
-  <title>Infinite Audio Labs — Free Online Audio Reverb, Speed, Pitch &amp; Mastering Studio</title>
-  <meta name="description" content="Infinite Audio Labs by Narwal Software Solutions: free browser-based studio for 3D Dattorro reverb, phase-locked speed &amp; pitch shifting, velvet sub-bass, beat/vocal control, HF harshness smoothing, live spectrum metering, and 16-bit TPDF WAV export." />
-  <meta name="keywords" content="Infinite Audio Labs, online reverb, slowed and reverb maker, audio speed changer, pitch shifter online, bass boost audio, Web Audio API studio, studio WAV export, Narwal Software Solutions" />
+  <title>Infinite Audio Labs — Free Online Audio Reverb, Bass &amp; HF Smoothness Studio</title>
+  <meta name="description" content="Infinite Audio Labs by Narwal Software Solutions: free browser-based studio for 3D Dattorro reverb, velvet sub-bass boost, adaptive HF smoothness, live spectrum metering, and 16-bit TPDF WAV export." />
+  <meta name="keywords" content="Infinite Audio Labs, online reverb, bass boost audio, HF reducer, high frequency smoothness, Web Audio API studio, studio WAV export, Narwal Software Solutions" />
   <meta name="author" content="Narwal Software Solutions" />
   <meta name="robots" content="index, follow, max-image-preview:large" />
   <meta name="theme-color" content="#2563EB" />
@@ -15,16 +15,16 @@
   <!-- Open Graph / Social Sharing -->
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="Infinite Audio Labs" />
-  <meta property="og:title" content="Infinite Audio Labs — Online Audio Reverb, Speed, Pitch &amp; Mastering Studio" />
-  <meta property="og:description" content="Free client-side studio audio lab with 3D Dattorro reverb, phase-locked speed &amp; pitch control, velvet sub-bass enhancement, beat/vocal intensity mixing, adaptive HF smoothness, lookahead true-peak limiter, and lossless WAV export." />
+  <meta property="og:title" content="Infinite Audio Labs — Online Audio Reverb, Bass &amp; HF Smoothness Studio" />
+  <meta property="og:description" content="Free client-side studio audio lab with 3D Dattorro reverb, velvet sub-bass enhancement, adaptive HF smoothness, lookahead true-peak limiter, and 16-bit WAV export." />
   <meta property="og:url" content="https://narwal-software-solutions.github.io/Infinite-Audio-Labs/" />
   <meta property="og:image" content="https://narwal-software-solutions.github.io/Infinite-Audio-Labs/assets/logo.png" />
   <meta property="og:image:alt" content="Infinite Audio Labs Logo" />
 
   <!-- Twitter Card -->
   <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="Infinite Audio Labs — Online Audio Reverb, Speed, Pitch &amp; Mastering Studio" />
-  <meta name="twitter:description" content="Free browser-based audio DSP studio for reverb, speed, pitch shifting, velvet sub-bass, beat/vocal mixing, HF smoothness, and TPDF WAV export." />
+  <meta name="twitter:title" content="Infinite Audio Labs — Online Audio Reverb, Bass &amp; HF Smoothness Studio" />
+  <meta name="twitter:description" content="Free browser-based audio studio for 3D reverb, velvet sub-bass, HF smoothness, and lossless WAV export." />
   <meta name="twitter:image" content="https://narwal-software-solutions.github.io/Infinite-Audio-Labs/assets/logo.png" />
 
   <!-- Structured Data -->
@@ -37,7 +37,7 @@
     "image": "https://narwal-software-solutions.github.io/Infinite-Audio-Labs/assets/logo.png",
     "applicationCategory": "MultimediaApplication",
     "operatingSystem": "Any (Web Browser)",
-    "description": "Free client-side studio audio workstation with upload-time UVR MDX-Net neural vocal/beat stem separation, Laroche-Dolson phase-locked speed and pitch shifting, parallel velvet sub-bass enhancement with sub-octave synthesis and auto-loudness, 3D Dattorro reverb, calibrated 3-band high-frequency smoothness, lookahead true-peak mastering limiter, and 16-bit TPDF WAV export.",
+    "description": "Free client-side browser audio studio with 3D Dattorro spatial reverb, parallel velvet sub-bass enhancement, calibrated 3-band high-frequency smoothness, lookahead true-peak mastering limiter, and 16-bit TPDF WAV export.",
     "offers": {
       "@type": "Offer",
       "price": "0",
@@ -46,7 +46,8 @@
     "creator": {
       "@type": "Organization",
       "name": "Narwal Software Solutions",
-      "email": "narwalindustries@gmail.com"
+      "url": "https://github.com/Narwal-Software-Solutions/Infinite-Audio-Labs",
+      "email": "Contact.NarwalSoftware@gmail.com"
     }
   }
   </script>
@@ -54,46 +55,6 @@
   <link rel="icon" type="image/png" href="assets/logo.png" />
   <link rel="apple-touch-icon" href="assets/logo.png" />
   <link rel="stylesheet" href="styles.css" />
-  <script>
-    (function () {
-      try {
-        if (window.crossOriginIsolated) {
-          sessionStorage.removeItem('ial_coi_reloaded');
-          return;
-        }
-        if (!('serviceWorker' in navigator)) return;
-        if (location.protocol !== 'https:' && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1') return;
-        var canGuard = false;
-        try {
-          sessionStorage.setItem('ial_coi_probe', '1');
-          canGuard = sessionStorage.getItem('ial_coi_probe') === '1';
-          sessionStorage.removeItem('ial_coi_probe');
-        } catch (_) {
-          canGuard = false;
-        }
-        if (!canGuard) return;
-
-        function reloadOnceForCOI() {
-          try {
-            if (window.__ialHasTrack || window.crossOriginIsolated || sessionStorage.getItem('ial_coi_reloaded') === '1') return;
-            sessionStorage.setItem('ial_coi_reloaded', '1');
-            if (sessionStorage.getItem('ial_coi_reloaded') === '1') {
-              location.reload();
-            }
-          } catch (_) {}
-        }
-
-        navigator.serviceWorker.register('./coi-serviceworker.js').then(function (reg) {
-          reg.update().catch(function () {});
-          if (navigator.serviceWorker.controller) {
-            reloadOnceForCOI();
-            return;
-          }
-          navigator.serviceWorker.addEventListener('controllerchange', reloadOnceForCOI);
-        }).catch(function () {});
-      } catch (_) {}
-    })();
-  </script>
 </head>
 <body>
   <div id="toast-container" class="toast-container"></div>
@@ -121,7 +82,7 @@
             </svg>
             <span id="export-btn-label">Export Studio WAV</span>
           </button>
-          <button id="btn-export-options" type="button" class="btn export-gear-btn" aria-expanded="false" aria-controls="export-options-panel" title="Export format, stems & LUFS options">
+          <button id="btn-export-options" type="button" class="btn export-gear-btn" aria-expanded="false" aria-controls="export-options-panel" title="Export format, stems &amp; LUFS options">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
               <polyline points="6 9 12 15 18 9"></polyline>
             </svg>
@@ -130,26 +91,47 @@
             <div class="export-opt-group">
               <div class="export-opt-label">Format</div>
               <div class="pills-row">
-                <button type="button" class="pill-btn export-fmt-pill" data-format="wav24">24-bit WAV</button>
-                <button type="button" class="pill-btn export-fmt-pill active" data-format="wav16">16-bit WAV</button>
-                <button type="button" class="pill-btn export-fmt-pill" data-format="mp3">320k MP3</button>
+                <button type="button" class="pill-btn pro-locked-pill" data-pro-feature="24-bit Studio WAV Export">
+                  <svg class="lock-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+                  24-bit WAV
+                </button>
+                <button type="button" class="pill-btn active" aria-pressed="true">16-bit WAV</button>
+                <button type="button" class="pill-btn pro-locked-pill" data-pro-feature="320 kbps MP3 Export">
+                  <svg class="lock-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+                  320k MP3
+                </button>
               </div>
             </div>
             <div class="export-opt-group">
               <div class="export-opt-label">Export Content</div>
               <div class="pills-row">
-                <button type="button" class="pill-btn export-stem-pill active" data-stem="master">Full Master</button>
-                <button type="button" class="pill-btn export-stem-pill" data-stem="vocal">Vocals Only</button>
-                <button type="button" class="pill-btn export-stem-pill" data-stem="beat">Beat Only</button>
-                <button type="button" class="pill-btn export-stem-pill" data-stem="all">All Stems</button>
+                <button type="button" class="pill-btn active" aria-pressed="true">Full Master</button>
+                <button type="button" class="pill-btn pro-locked-pill" data-pro-feature="Vocals-Only Stem Export">
+                  <svg class="lock-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+                  Vocals Only
+                </button>
+                <button type="button" class="pill-btn pro-locked-pill" data-pro-feature="Beat-Only Stem Export">
+                  <svg class="lock-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+                  Beat Only
+                </button>
+                <button type="button" class="pill-btn pro-locked-pill" data-pro-feature="Multi-Stem Bundle Export">
+                  <svg class="lock-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+                  All Stems
+                </button>
               </div>
             </div>
             <div class="export-opt-group">
               <div class="export-opt-label">Target Loudness (BS.1770-4)</div>
               <div class="pills-row">
-                <button type="button" class="pill-btn export-lufs-pill active" data-lufs="off">Original</button>
-                <button type="button" class="pill-btn export-lufs-pill" data-lufs="-14">-14 LUFS</button>
-                <button type="button" class="pill-btn export-lufs-pill" data-lufs="-9">-9 LUFS</button>
+                <button type="button" class="pill-btn active" aria-pressed="true">Original</button>
+                <button type="button" class="pill-btn pro-locked-pill" data-pro-feature="-14 LUFS Mastering Normalization">
+                  <svg class="lock-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+                  -14 LUFS
+                </button>
+                <button type="button" class="pill-btn pro-locked-pill" data-pro-feature="-9 LUFS Loud Mastering Normalization">
+                  <svg class="lock-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+                  -9 LUFS
+                </button>
               </div>
             </div>
           </div>
@@ -201,20 +183,16 @@
             </svg>
           </div>
           <div style="min-width:0">
-            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-              <div id="track-title" class="track-title">Track Name</div>
-              <span id="clip-badge" class="clip-badge" hidden>Clipping Detected</span>
-            </div>
+            <div id="track-title" class="track-title">Track Name</div>
             <div id="track-meta" class="track-meta">Stereo</div>
           </div>
         </div>
         <div class="track-bar-actions">
-          <label class="pitch-toggle compact-toggle" title="Reconstruct hard-clipped peaks via Cubic Hermite interpolation">
-            <span class="control-hint" style="font-weight:600; color:var(--ink);">De-Clip</span>
-            <input id="toggle-declip" type="checkbox" />
-            <span id="val-declip" class="toggle-status">OFF</span>
-            <span class="toggle-track"><span class="toggle-thumb"></span></span>
-          </label>
+          <button type="button" class="pro-locked-pill pill-btn" data-pro-feature="Cubic Hermite Peak De-Clipper" title="Pro Feature in Android App">
+            <svg class="lock-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+            De-Clip
+            <span class="pro-tag">PRO</span>
+          </button>
           <button id="btn-change-track" type="button" class="btn">Change Track</button>
         </div>
       </div>
@@ -258,7 +236,11 @@
             </div>
             <div style="margin-top:4px; display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
               <button id="btn-loop" type="button" class="btn btn-active" style="height:26px; padding:0 10px; font-size:0.72rem;">Loop: On</button>
-              <button id="btn-ab-compare" type="button" class="btn" disabled title="Loudness-matched A/B Compare (Shortcut: B)" style="height:26px; padding:0 10px; font-size:0.72rem;">A/B: Processed</button>
+              <button id="btn-ab-compare" type="button" class="btn pro-locked-btn" data-pro-feature="Loudness-Matched A/B Compare" title="Pro Feature in Android App" style="height:26px; padding:0 10px; font-size:0.72rem;">
+                <svg class="lock-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+                A/B Compare
+                <span class="pro-tag">PRO</span>
+              </button>
             </div>
           </div>
         </div>
@@ -286,57 +268,87 @@
     </section>
 
     <!-- Studio Presets Strip -->
-    <section class="presets-bar studio-card" aria-label="One-Click Studio Presets">
+    <section class="presets-bar studio-card" aria-label="Studio Presets">
       <div class="presets-head">
         <span class="control-hint" style="font-weight:700; color:var(--ink); letter-spacing:0.02em; text-transform:uppercase; font-family:var(--font-mono); font-size:0.68rem;">Studio Presets</span>
         <div id="presets-row" class="pills-row">
-          <button type="button" class="pill-btn preset-pill active" data-preset="default">Default</button>
-          <button type="button" class="pill-btn preset-pill" data-preset="midnight">Midnight Slowed + Reverb</button>
-          <button type="button" class="pill-btn preset-pill" data-preset="vocal">Crystal Vocal Boost</button>
-          <button type="button" class="pill-btn preset-pill" data-preset="carsub">Velvet Car Sub</button>
-          <button type="button" class="pill-btn preset-pill" data-preset="restore">Fix Harsh / Distorted</button>
-          <button type="button" class="pill-btn preset-pill" data-preset="acapella">Pure Acapella</button>
-          <button type="button" class="pill-btn preset-pill" data-preset="instrumental">Pure Instrumental</button>
+          <button id="btn-preset-default" type="button" class="pill-btn active">Default</button>
+          <button type="button" class="pill-btn pro-locked-pill" data-pro-feature="Midnight Slowed + Reverb Preset">
+            <svg class="lock-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+            Midnight Slowed + Reverb
+          </button>
+          <button type="button" class="pill-btn pro-locked-pill" data-pro-feature="Crystal Vocal Boost Preset">
+            <svg class="lock-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+            Crystal Vocal Boost
+          </button>
+          <button type="button" class="pill-btn pro-locked-pill" data-pro-feature="Velvet Car Sub Preset">
+            <svg class="lock-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+            Velvet Car Sub
+          </button>
+          <button type="button" class="pill-btn pro-locked-pill" data-pro-feature="Fix Harsh / Distorted Preset">
+            <svg class="lock-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+            Fix Harsh / Distorted
+          </button>
+          <button type="button" class="pill-btn pro-locked-pill" data-pro-feature="Pure Acapella Stem Preset">
+            <svg class="lock-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+            Pure Acapella
+          </button>
+          <button type="button" class="pill-btn pro-locked-pill" data-pro-feature="Pure Instrumental Stem Preset">
+            <svg class="lock-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+            Pure Instrumental
+          </button>
         </div>
       </div>
     </section>
 
     <!-- Studio Controls -->
     <section class="controls-grid">
-      <!-- 1. Speed -->
-      <div class="control-card">
+      <!-- 1. Speed (PRO Dummy Locked) -->
+      <div class="control-card pro-locked-card" role="button" tabindex="0" data-pro-feature="Phase-Locked Speed Control" aria-label="Speed Control (Pro Feature in Android App)">
         <div class="control-head">
-          <label for="slider-speed" class="control-label">Speed</label>
-          <span id="val-speed" class="control-value">1.00x</span>
+          <div class="control-title-wrap">
+            <span class="control-label">Speed</span>
+            <span class="pro-badge">
+              <svg class="lock-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+              PRO
+            </span>
+          </div>
+          <span class="control-value muted-val">1.00x</span>
         </div>
-        <input id="slider-speed" type="range" min="0.50" max="2.00" step="0.01" value="1.00" class="studio-slider" />
-        <div class="slider-scale">
-          <span class="scale-tick edge-start" style="--p: 0;" data-target="speed" data-value="0.50">0.50x</span>
-          <span class="scale-tick" style="--p: 0.333333;" data-target="speed" data-value="1.00">1.00x</span>
-          <span class="scale-tick" style="--p: 0.666667;" data-target="speed" data-value="1.50">1.50x</span>
-          <span class="scale-tick edge-end" style="--p: 1;" data-target="speed" data-value="2.00">2.00x</span>
+        <div class="pro-locked-inner" aria-hidden="true">
+          <input type="range" min="0.50" max="2.00" step="0.01" value="1.00" class="studio-slider" style="--val-p: 0.333333;" disabled />
+          <div class="slider-scale">
+            <span class="scale-tick edge-start" style="--p: 0;">0.50x</span>
+            <span class="scale-tick" style="--p: 0.333333;">1.00x</span>
+            <span class="scale-tick" style="--p: 0.666667;">1.50x</span>
+            <span class="scale-tick edge-end" style="--p: 1;">2.00x</span>
+          </div>
+          <div class="pills-row">
+            <span class="pill-btn">0.80x</span>
+            <span class="pill-btn active">1x</span>
+            <span class="pill-btn">1.20x</span>
+          </div>
         </div>
-        <div class="pills-row">
-          <button type="button" class="pill-btn speed-pill" data-speed="0.80">0.80x</button>
-          <button type="button" class="pill-btn speed-pill active" data-speed="1.00">1x</button>
-          <button type="button" class="pill-btn speed-pill" data-speed="1.20">1.20x</button>
-        </div>
+        <div class="control-hint">Phase-locked tempo stretching (0.50x&ndash;2.00x) available in the Android app</div>
       </div>
 
-      <!-- 2. Flagship Hybrid Spatial Reverb -->
+      <!-- 2. Reverb (WORKING Combined + PRO Dummy Split/Profiles/Pre-Delay/Duck) -->
       <div class="control-card">
         <div class="control-head">
           <div class="control-title-wrap">
             <label for="slider-reverb" class="control-label">Reverb</label>
             <div class="mode-pills" role="group" aria-label="Reverb Routing Mode">
-              <button id="reverb-mode-combined" type="button" class="pill-btn reverb-mode-pill active" data-mode="combined" style="padding:3px 9px; font-size:11px;">Combined</button>
-              <button id="reverb-mode-split" type="button" class="pill-btn reverb-mode-pill" data-mode="split" style="padding:3px 9px; font-size:11px;">Split</button>
+              <button type="button" class="pill-btn active" style="padding:3px 9px; font-size:11px;" aria-pressed="true">Combined</button>
+              <button type="button" class="pill-btn pro-locked-pill" data-pro-feature="Split Vocal &amp; Beat Reverb" style="padding:3px 9px; font-size:11px;">
+                <svg class="lock-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+                Split
+              </button>
             </div>
           </div>
           <span id="val-reverb" class="control-value">0%</span>
         </div>
 
-        <div id="reverb-combined-wrap" style="display:flex; flex-direction:column; gap:10px;">
+        <div style="display:flex; flex-direction:column; gap:10px;">
           <input id="slider-reverb" type="range" min="0" max="100" step="1" value="0" class="studio-slider" />
           <div class="slider-scale">
             <span class="scale-tick edge-start" style="--p: 0;" data-target="reverb" data-value="0">0%</span>
@@ -345,63 +357,69 @@
           </div>
         </div>
 
-        <div id="reverb-split-wrap" class="reverb-split-wrap" hidden>
-          <div id="reverb-split-notice" class="control-hint" hidden style="color:var(--blue);">Waiting for AI stem split — applying combined until ready</div>
-          <div class="compact-slider-row">
-            <div class="compact-slider-head"><span>Vocal Reverb</span><strong id="val-reverb-vocal" class="control-value" style="font-size:0.8rem;">0%</strong></div>
-            <input id="slider-reverb-vocal" type="range" min="0" max="100" step="1" value="0" class="studio-slider" />
-          </div>
-          <div class="compact-slider-row">
-            <div class="compact-slider-head"><span>Beat Reverb</span><strong id="val-reverb-beat" class="control-value" style="font-size:0.8rem;">0%</strong></div>
-            <input id="slider-reverb-beat" type="range" min="0" max="100" step="1" value="0" class="studio-slider" />
-          </div>
-        </div>
-
         <div class="pills-row">
-          <button type="button" class="pill-btn reverb-profile-pill" data-profile="plate">Studio Plate</button>
-          <button type="button" class="pill-btn reverb-profile-pill" data-profile="hall">Concert Hall</button>
-          <button type="button" class="pill-btn reverb-profile-pill" data-profile="room">Tight Room</button>
-          <button type="button" class="pill-btn reverb-profile-pill active" data-profile="lofi">Warm Lo-Fi</button>
+          <button type="button" class="pill-btn pro-locked-pill" data-pro-feature="Studio Plate Reverb Profile">
+            <svg class="lock-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+            Studio Plate
+          </button>
+          <button type="button" class="pill-btn pro-locked-pill" data-pro-feature="Concert Hall Reverb Profile">
+            <svg class="lock-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+            Concert Hall
+          </button>
+          <button type="button" class="pill-btn pro-locked-pill" data-pro-feature="Tight Room Reverb Profile">
+            <svg class="lock-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+            Tight Room
+          </button>
+          <button type="button" class="pill-btn active" aria-pressed="true">Warm Lo-Fi</button>
         </div>
 
-        <div class="reverb-fine-grid">
-          <div class="compact-slider-row">
-            <div class="compact-slider-head"><span>Pre-Delay</span><strong id="val-predelay" class="mono-val">26 ms</strong></div>
-            <input id="slider-predelay" type="range" min="0" max="80" step="1" value="26" class="studio-slider" />
+        <div class="reverb-fine-grid pro-locked-subrow" role="button" tabindex="0" data-pro-feature="Custom Pre-Delay &amp; Sidechain Ducking">
+          <div class="compact-slider-row pro-locked-inner" aria-hidden="true">
+            <div class="compact-slider-head">
+              <span>Pre-Delay <span class="pro-inline-lock">PRO</span></span>
+              <strong class="mono-val">26 ms</strong>
+            </div>
+            <input type="range" min="0" max="80" step="1" value="26" class="studio-slider" style="--val-p: 0.325;" disabled />
           </div>
-          <div class="compact-slider-row">
-            <div class="compact-slider-head"><span>Sidechain Duck</span><strong id="val-ducking" class="mono-val">35%</strong></div>
-            <input id="slider-ducking" type="range" min="0" max="100" step="1" value="35" class="studio-slider" />
+          <div class="compact-slider-row pro-locked-inner" aria-hidden="true">
+            <div class="compact-slider-head">
+              <span>Sidechain Duck <span class="pro-inline-lock">PRO</span></span>
+              <strong class="mono-val">35%</strong>
+            </div>
+            <input type="range" min="0" max="100" step="1" value="35" class="studio-slider" style="--val-p: 0.35;" disabled />
           </div>
         </div>
       </div>
 
-      <!-- 3. Pitch -->
-      <div class="control-card">
+      <!-- 3. Pitch (PRO Dummy Locked) -->
+      <div class="control-card pro-locked-card" role="button" tabindex="0" data-pro-feature="Formant-Preserving Pitch Shifter" aria-label="Pitch Control (Pro Feature in Android App)">
         <div class="control-head">
           <div class="control-title-wrap">
             <span class="control-label">Pitch</span>
-            <button id="btn-pitch-zero" type="button" class="pill-btn" style="padding:4px 10px; font-size:11px;">0.0 st</button>
+            <span class="pro-badge">
+              <svg class="lock-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+              PRO
+            </span>
           </div>
-          <label class="pitch-toggle" aria-label="Toggle Pitch Shift">
-            <input id="toggle-pitch" type="checkbox" />
-            <span id="val-pitch" class="toggle-status">OFF</span>
+          <div class="pitch-toggle pro-locked-inner" aria-hidden="true">
+            <span class="toggle-status">OFF</span>
             <span class="toggle-track"><span class="toggle-thumb"></span></span>
-          </label>
-        </div>
-        <div id="pitch-wrap" class="pitch-disabled" style="display:flex; flex-direction:column; gap:10px;">
-          <input id="slider-pitch" type="range" min="-12.0" max="12.0" step="0.5" value="0.0" class="studio-slider" />
-          <div class="slider-scale">
-            <span class="scale-tick edge-start" style="--p: 0;" data-target="pitch" data-value="-12">-12 st</span>
-            <span class="scale-tick" style="--p: 0.25;" data-target="pitch" data-value="-6">-6 st</span>
-            <span class="scale-tick" style="--p: 0.5;" data-target="pitch" data-value="0">0 st</span>
-            <span class="scale-tick" style="--p: 0.75;" data-target="pitch" data-value="6">+6 st</span>
-            <span class="scale-tick edge-end" style="--p: 1;" data-target="pitch" data-value="12">+12 st</span>
           </div>
         </div>
+        <div class="pro-locked-inner" style="display:flex; flex-direction:column; gap:10px;" aria-hidden="true">
+          <input type="range" min="-12.0" max="12.0" step="0.5" value="0.0" class="studio-slider" style="--val-p: 0.5;" disabled />
+          <div class="slider-scale">
+            <span class="scale-tick edge-start" style="--p: 0;">-12 st</span>
+            <span class="scale-tick" style="--p: 0.25;">-6 st</span>
+            <span class="scale-tick" style="--p: 0.5;">0 st</span>
+            <span class="scale-tick" style="--p: 0.75;">+6 st</span>
+            <span class="scale-tick edge-end" style="--p: 1;">+12 st</span>
+          </div>
+        </div>
+        <div class="control-hint">Independent &plusmn;12 semitone pitch transposition available in the Android app</div>
       </div>
 
-      <!-- 4. Bass Boost (Upgraded Velvet Sub-Bass + Auto-Loudness Compensation) -->
+      <!-- 4. Bass Boost (WORKING + PRO Dummy Sub-Toggles) -->
       <div class="control-card">
         <div class="control-head">
           <label for="slider-bass" class="control-label">Bass Boost</label>
@@ -413,65 +431,85 @@
           <span class="scale-tick" style="--p: 0.5;" data-target="bass" data-value="50">50%</span>
           <span class="scale-tick edge-end" style="--p: 1;" data-target="bass" data-value="100">100%</span>
         </div>
-        <div class="control-subrow">
-          <span class="control-hint">Auto-Loudness (Fletcher-Munson)</span>
-          <label class="pitch-toggle" aria-label="Toggle Auto-Loudness Compensation">
-            <input id="toggle-loudness" type="checkbox" />
-            <span id="val-loudness" class="toggle-status">OFF</span>
+        <div class="control-subrow pro-locked-subrow" role="button" tabindex="0" data-pro-feature="Auto-Loudness (Fletcher-Munson) Compensation">
+          <span class="control-hint" style="display:flex; align-items:center; gap:6px;">
+            Auto-Loudness (Fletcher-Munson)
+            <span class="pro-badge pro-badge-sm">
+              <svg class="lock-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+              PRO
+            </span>
+          </span>
+          <div class="pitch-toggle pro-locked-inner" aria-hidden="true">
+            <span class="toggle-status">OFF</span>
             <span class="toggle-track"><span class="toggle-thumb"></span></span>
-          </label>
+          </div>
         </div>
-        <div class="control-subrow">
-          <span class="control-hint">Sub-Bass Mono Maker (&lt; 110 Hz LR4)</span>
-          <label class="pitch-toggle" aria-label="Toggle Sub-Bass Mono Maker">
-            <input id="toggle-sub-mono" type="checkbox" />
-            <span id="val-sub-mono" class="toggle-status">OFF</span>
+        <div class="control-subrow pro-locked-subrow" role="button" tabindex="0" data-pro-feature="Sub-Bass Mono Maker (&lt; 110 Hz LR4)">
+          <span class="control-hint" style="display:flex; align-items:center; gap:6px;">
+            Sub-Bass Mono Maker (&lt; 110 Hz LR4)
+            <span class="pro-badge pro-badge-sm">
+              <svg class="lock-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+              PRO
+            </span>
+          </span>
+          <div class="pitch-toggle pro-locked-inner" aria-hidden="true">
+            <span class="toggle-status">OFF</span>
             <span class="toggle-track"><span class="toggle-thumb"></span></span>
-          </label>
+          </div>
         </div>
       </div>
 
-      <!-- 5. Beat Intensity -->
-      <div class="control-card">
+      <!-- 5. Beat Intensity (PRO Dummy Locked) -->
+      <div class="control-card pro-locked-card" role="button" tabindex="0" data-pro-feature="AI Beat Stem Isolation &amp; Intensity" aria-label="Beat Intensity (Pro Feature in Android App)">
         <div class="control-head">
           <div class="control-title-wrap">
-            <label for="slider-beat" class="control-label">Beat Intensity</label>
-            <button id="btn-beat-reset" type="button" class="pill-btn" style="padding:4px 10px; font-size:11px;">100%</button>
+            <span class="control-label">Beat Intensity</span>
+            <span class="pro-badge">
+              <svg class="lock-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+              PRO
+            </span>
           </div>
-          <span id="val-beat" class="control-value">100%</span>
+          <span class="control-value muted-val">100%</span>
         </div>
-        <input id="slider-beat" type="range" min="0" max="200" step="1" value="100" class="studio-slider" />
-        <div class="slider-scale">
-          <span class="scale-tick edge-start" style="--p: 0;" data-target="beat" data-value="0">0%</span>
-          <span class="scale-tick" style="--p: 0.25;" data-target="beat" data-value="50">50%</span>
-          <span class="scale-tick" style="--p: 0.5;" data-target="beat" data-value="100">100%</span>
-          <span class="scale-tick" style="--p: 0.75;" data-target="beat" data-value="150">150%</span>
-          <span class="scale-tick edge-end" style="--p: 1;" data-target="beat" data-value="200">200%</span>
+        <div class="pro-locked-inner" style="display:flex; flex-direction:column; gap:12px;" aria-hidden="true">
+          <input type="range" min="0" max="200" step="1" value="100" class="studio-slider" style="--val-p: 0.5;" disabled />
+          <div class="slider-scale">
+            <span class="scale-tick edge-start" style="--p: 0;">0%</span>
+            <span class="scale-tick" style="--p: 0.25;">50%</span>
+            <span class="scale-tick" style="--p: 0.5;">100%</span>
+            <span class="scale-tick" style="--p: 0.75;">150%</span>
+            <span class="scale-tick edge-end" style="--p: 1;">200%</span>
+          </div>
         </div>
-        <div class="control-hint">Phase-locked neural instrumental residual (0% mute &middot; 100% unity &middot; 200% +6 dB)</div>
+        <div class="control-hint">AI instrumental stem separation (0% mute to +6 dB) available in the Android app</div>
       </div>
 
-      <!-- 6. Vocal Intensity -->
-      <div class="control-card">
+      <!-- 6. Vocal Intensity (PRO Dummy Locked) -->
+      <div class="control-card pro-locked-card" role="button" tabindex="0" data-pro-feature="AI Vocal Stem Isolation &amp; Intensity" aria-label="Vocal Intensity (Pro Feature in Android App)">
         <div class="control-head">
           <div class="control-title-wrap">
-            <label for="slider-vocal" class="control-label">Vocal Intensity</label>
-            <button id="btn-vocal-reset" type="button" class="pill-btn" style="padding:4px 10px; font-size:11px;">100%</button>
+            <span class="control-label">Vocal Intensity</span>
+            <span class="pro-badge">
+              <svg class="lock-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+              PRO
+            </span>
           </div>
-          <span id="val-vocal" class="control-value">100%</span>
+          <span class="control-value muted-val">100%</span>
         </div>
-        <input id="slider-vocal" type="range" min="0" max="200" step="1" value="100" class="studio-slider" />
-        <div class="slider-scale">
-          <span class="scale-tick edge-start" style="--p: 0;" data-target="vocal" data-value="0">0%</span>
-          <span class="scale-tick" style="--p: 0.25;" data-target="vocal" data-value="50">50%</span>
-          <span class="scale-tick" style="--p: 0.5;" data-target="vocal" data-value="100">100%</span>
-          <span class="scale-tick" style="--p: 0.75;" data-target="vocal" data-value="150">150%</span>
-          <span class="scale-tick edge-end" style="--p: 1;" data-target="vocal" data-value="200">200%</span>
+        <div class="pro-locked-inner" style="display:flex; flex-direction:column; gap:12px;" aria-hidden="true">
+          <input type="range" min="0" max="200" step="1" value="100" class="studio-slider" style="--val-p: 0.5;" disabled />
+          <div class="slider-scale">
+            <span class="scale-tick edge-start" style="--p: 0;">0%</span>
+            <span class="scale-tick" style="--p: 0.25;">50%</span>
+            <span class="scale-tick" style="--p: 0.5;">100%</span>
+            <span class="scale-tick" style="--p: 0.75;">150%</span>
+            <span class="scale-tick edge-end" style="--p: 1;">200%</span>
+          </div>
         </div>
-        <div class="control-hint">UVR MDX-Net AI vocal stem cached locally in browser (WebGPU / WASM)</div>
+        <div class="control-hint">AI vocal stem isolation &amp; boost (0% mute to +6 dB) available in the Android app</div>
       </div>
 
-      <!-- 7. High-Frequency Smoothness -->
+      <!-- 7. High-Frequency Smoothness (WORKING) -->
       <div class="control-card full-width">
         <div class="control-head">
           <div class="control-title-wrap">
@@ -491,7 +529,7 @@
         <div class="control-hint">Calibrated 3-band dynamic de-harshing (3.4 kHz presence, 6.8 kHz sibilance &amp; 10.5 kHz air) without dulling natural sparkle</div>
       </div>
 
-      <!-- 8. Track Volume -->
+      <!-- 8. Track Volume (WORKING) -->
       <div class="control-card full-width">
         <div class="control-head">
           <label for="slider-volume" class="control-label">Track Volume</label>
@@ -507,161 +545,152 @@
       </div>
     </section>
 
-    <!-- Studio Signal Chain Architecture -->
-    <section class="studio-card lab-section" aria-label="DSP Signal Chain Architecture">
-      <div class="lab-section-head">
-        <div>
-          <h2 class="lab-title">DSP Signal Chain</h2>
-          <p class="lab-subtitle">Low-latency browser routing powered by custom AudioWorklet cores &amp; native Web Audio parallel filtering</p>
+    <!-- Android App Pro Banner -->
+    <section class="studio-card pro-app-banner" aria-label="Infinite Audio Labs Android App">
+      <div class="pro-app-brand">
+        <div class="pro-app-logo">
+          <img src="assets/logo.png" alt="Infinite Audio Labs App Logo" />
         </div>
-        <span class="lab-badge">6-Stage Pipeline &middot; Local DSP</span>
-      </div>
-
-      <div class="chain-grid">
-        <div class="chain-node">
-          <div class="chain-step">Stage 00 &middot; 01</div>
-          <div class="chain-title">Restore &amp; Neural Stems</div>
-          <div class="chain-sub">Cubic Hermite peak De-Clipper, -6 dB headroom &amp; UVR MDX-Net AI stems (Beat = Mix &minus; Vocal)</div>
-        </div>
-        <div class="chain-node">
-          <div class="chain-step">Stage 02</div>
-          <div class="chain-title">Dual-Bus Stretch &amp; Pitch</div>
-          <div class="chain-sub">Sample-locked Beat/Vocal/Dry Reference buses via 2048-pt Laroche-Dolson STFT (8&times; overlap)</div>
-        </div>
-        <div class="chain-node">
-          <div class="chain-step">Stage 03</div>
-          <div class="chain-title">Velvet Sub &amp; Mono Maker</div>
-          <div class="chain-sub">Dual 95 Hz LPF, 25&ndash;45 Hz sub-octave synth, 260 Hz mud cut &amp; LR4 Side-only &lt;110 Hz Mono Maker</div>
-        </div>
-        <div class="chain-node">
-          <div class="chain-step">Stage 04</div>
-          <div class="chain-title">Hybrid Spatial Reverb</div>
-          <div class="chain-sub">Combined or Split Beat/Vocal Dattorro tank &middot; 4 space profiles, 0&ndash;80 ms pre-delay, wet mud cut &amp; sidechain ducking</div>
-        </div>
-        <div class="chain-node">
-          <div class="chain-step">Stage 05</div>
-          <div class="chain-title">HF Smoothness</div>
-          <div class="chain-sub">Post-reverb 3-band RMS de-harshing at 3.4 kHz, 6.8 kHz &amp; 10.5 kHz with reverb-aware gating</div>
-        </div>
-        <div class="chain-node">
-          <div class="chain-step">Stage 06</div>
-          <div class="chain-title">2x Oversampled Mastering</div>
-          <div class="chain-sub">Soft bus guard, 20:1 comp, 2x oversampled 5 ms TP limiter, BS.1770-4 LUFS &amp; matched A/B</div>
+        <div class="pro-app-banner-copy">
+          <span class="lab-badge">Google Play &middot; Android App</span>
+          <h2 class="lab-title" style="margin-top:6px;">Unlock Full Pro Mastering &amp; AI Vocal / Beat Split</h2>
+          <p class="lab-subtitle">Get the native <strong>Infinite Audio Labs</strong> app on Google Play for AI Vocal &amp; Beat separation, Split Reverb, Phase-Locked Speed &amp; Pitch, De-Clipper, 24-bit WAV / 320k MP3 / Stem Export, and LUFS normalization.</p>
         </div>
       </div>
-
-      <div class="chain-foot">
-        <span class="chain-foot-label">Export Parity</span>
-        <span>Offline <strong>24-bit / 16-bit TPDF WAV &amp; 320k MP3</strong> rendering runs the exact same DSP chain sample-for-sample with stem bounces and <strong>2-pass BS.1770-4 LUFS normalization</strong>.</span>
-      </div>
+      <a href="https://play.google.com/store/apps/details?id=com.infinite_audio_labs" target="_blank" rel="noopener noreferrer" class="btn btn-primary pro-play-btn">
+        <span class="playstore-badge" aria-hidden="true">
+          <svg class="playstore-ico" viewBox="0 0 24 24">
+            <path fill="#00D26A" d="M3.7 2.2C4.1 1.9 4.7 1.9 5.4 2.3L16.1 8.8l-2.8 3.2L3.7 2.2z"/>
+            <path fill="#00A0FF" d="M3.7 2.2C3.3 2.5 3 3.1 3 4v16c0 .9.3 1.5.7 1.8L13.3 12 3.7 2.2z"/>
+            <path fill="#FFBC00" d="M16.1 8.8l4.5 2.5c.8.4.8 1 0 1.4l-4.5 2.5L13.3 12l2.8-3.2z"/>
+            <path fill="#FF3A44" d="M13.3 12l2.8 3.2L5.4 21.7c-.7.4-1.3.4-1.7.1L13.3 12z"/>
+          </svg>
+        </span>
+        Download on Google Play
+      </a>
     </section>
 
-    <!-- Technical Specs & Studio Workflow -->
-    <section class="lab-two-col" aria-label="Technical Specifications and Studio Guide">
-      <div class="studio-card lab-section">
-        <div class="lab-section-head">
-          <div>
-            <h2 class="lab-title">Engine Specifications</h2>
-            <p class="lab-subtitle">Verified DSP parameters &amp; mastering tolerances</p>
+    <!-- Organization, Support & Legal Actions -->
+    <section class="studio-card org-hub" aria-label="Narwal Software Solutions Links and Support">
+      <div class="org-hub-head">
+        <div class="org-brand">
+          <div class="org-logo-box">
+            <img src="assets/org-logo.jpg" alt="Narwal Software Solutions Logo" />
           </div>
-          <span class="lab-badge">IEEE Float32</span>
+          <div style="min-width:0;">
+            <h2 class="lab-title">Narwal Software Solutions</h2>
+            <p class="lab-subtitle">Audio DSP Tools &amp; Mobile Apps &middot; Open Support, Privacy &amp; Repositories</p>
+          </div>
         </div>
-
-        <dl class="spec-list">
-          <div class="spec-row">
-            <dt class="spec-key">Neural Stem Engine</dt>
-            <dd class="spec-val">MDX-Net ONNX &middot; 7680-pt STFT &middot; 10% OLA</dd>
-          </div>
-          <div class="spec-row">
-            <dt class="spec-key">Stretch &amp; Pitch Core</dt>
-            <dd class="spec-val">2048-pt Phase-Locked &middot; 0.50x&ndash;2.00x &middot; &plusmn;12 st</dd>
-          </div>
-          <div class="spec-row">
-            <dt class="spec-key">Velvet Sub-Bass Path</dt>
-            <dd class="spec-val">2&times; 95 Hz LPF &middot; 25&ndash;45 Hz Sub-Octave</dd>
-          </div>
-          <div class="spec-row">
-            <dt class="spec-key">Main Clarity &amp; Punch</dt>
-            <dd class="spec-val">24 Hz HPF &middot; 260 Hz (&minus;2.5 dB) &middot; 4:1 Comp</dd>
-          </div>
-          <div class="spec-row">
-            <dt class="spec-key">HF Smoothness Bands</dt>
-            <dd class="spec-val">3.4 kHz &middot; 6.8 kHz &middot; 10.5 kHz Air Shelf</dd>
-          </div>
-          <div class="spec-row">
-            <dt class="spec-key">Input &amp; Sub-Mono</dt>
-            <dd class="spec-val">Cubic Hermite De-Clipper &middot; Side LR4 &lt; 110 Hz</dd>
-          </div>
-          <div class="spec-row">
-            <dt class="spec-key">Spatial Reverb Tank</dt>
-            <dd class="spec-val">Split Beat/Vocal &middot; 4 Profiles &middot; Ducking &middot; 0&ndash;80 ms</dd>
-          </div>
-          <div class="spec-row">
-            <dt class="spec-key">Master Protection</dt>
-            <dd class="spec-val">2x Oversampled 5 ms TP Limiter &middot; BS.1770-4 LUFS</dd>
-          </div>
-          <div class="spec-row">
-            <dt class="spec-key">Export Formats</dt>
-            <dd class="spec-val">24-bit / 16-bit TPDF WAV &middot; 320k MP3 &middot; Stems &middot; LUFS</dd>
-          </div>
-        </dl>
       </div>
 
-      <div class="studio-card lab-section">
-        <div class="lab-section-head">
-          <div>
-            <h2 class="lab-title">Studio Reference &amp; Controls</h2>
-            <p class="lab-subtitle">Gain staging, precision scrubbing &amp; shortcuts</p>
-          </div>
-          <span class="lab-badge">Quick Guide</span>
-        </div>
+      <div class="org-actions-grid">
+        <a href="https://narwal-software-solutions.github.io/Privacy-Policies/privacy-policy-Infinite-Audio-Labs.html" target="_blank" rel="noopener noreferrer" class="org-action-btn">
+          <span class="org-action-icon" aria-hidden="true">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+            </svg>
+          </span>
+          <span class="org-action-text">
+            <strong>Privacy Policy</strong>
+            <span>View official privacy policy</span>
+          </span>
+        </a>
 
-        <ul class="guide-list">
-          <li class="guide-item">
-            <span class="guide-kicker">Transport, A/B Compare &amp; Scrubbing</span>
-            <p>Click or drag across the waveform to audition any section instantly. Press <kbd class="kbd-chip">Space</kbd> to play/pause, <kbd class="kbd-chip">B</kbd> for loudness-matched A/B Compare, or use <strong>-5s / +5s</strong> for tight cue checks.</p>
-          </li>
-          <li class="guide-item">
-            <span class="guide-kicker">Velvet Sub-Bass &amp; Auto-Loudness</span>
-            <p>Dial <strong>Bass Boost</strong> for deep compressed sub-octave weight with automatic 260 Hz mud clearing. Enable <strong>Auto-Loudness</strong> to maintain balanced bass warmth at lower playback volumes.</p>
-          </li>
-          <li class="guide-item">
-            <span class="guide-kicker">Neural Beat / Vocal Stems &amp; HF Smoothness</span>
-            <p>Play immediately while <strong>MDX-Net AI</strong> separates vocals &amp; beat in the background (cached after first load). Adjust <strong>Beat</strong> &amp; <strong>Vocal</strong> from isolated stems to +6 dB, and raise <strong>HF Smoothness</strong> to tame harsh highs or reverb tails.</p>
-          </li>
-          <li class="guide-item">
-            <span class="guide-kicker">Instant Value Reset</span>
-            <p>Click any scale tick label beneath a slider to snap directly to that value, double-click a slider to reset it, or tap <strong>0.0 st</strong> / <strong>100%</strong> reset pills.</p>
-          </li>
-        </ul>
+        <a href="mailto:Contact.NarwalSoftware@gmail.com?subject=Infinite%20Audio%20Labs%20-%20Support%20%2F%20Bug%20%2F%20Feedback" class="org-action-btn">
+          <span class="org-action-icon" aria-hidden="true">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"></path>
+              <polyline points="22,6 12,13 2,6"></polyline>
+            </svg>
+          </span>
+          <span class="org-action-text">
+            <strong>Support, Bug &amp; Feedback</strong>
+            <span>Contact.NarwalSoftware@gmail.com</span>
+          </span>
+        </a>
+
+        <a href="https://github.com/Narwal-Software-Solutions/Infinite-Audio-Labs" target="_blank" rel="noopener noreferrer" class="org-action-btn">
+          <span class="org-action-icon" aria-hidden="true">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"></path>
+            </svg>
+          </span>
+          <span class="org-action-text">
+            <strong>View Repository</strong>
+            <span>Infinite-Audio-Labs on GitHub</span>
+          </span>
+        </a>
+
+        <a href="https://github.com/Narwal-Software-Solutions" target="_blank" rel="noopener noreferrer" class="org-action-btn">
+          <span class="org-action-icon org-action-img" aria-hidden="true">
+            <img src="assets/org-logo.jpg" alt="" />
+          </span>
+          <span class="org-action-text">
+            <strong>View Organization Profile</strong>
+            <span>Narwal Software Solutions</span>
+          </span>
+        </a>
       </div>
-    </section>
-
-    <!-- Studio Applications -->
-    <section class="usecase-grid" aria-label="Studio Applications">
-      <article class="control-card usecase-card">
-        <span class="chain-step">Mastering &amp; Edit</span>
-        <h3 class="usecase-title">Slowed + Reverb &amp; Smooth Treble</h3>
-        <p class="usecase-copy">Pair phase-locked tempo stretching with the 3D Dattorro spatial tank and adaptive HF Smoothness for lush atmospheric tails without ear fatigue.</p>
-      </article>
-      <article class="control-card usecase-card">
-        <span class="chain-step">Mix Rebalancing</span>
-        <h3 class="usecase-title">Beat, Vocal &amp; Sub-Bass Sculpting</h3>
-        <p class="usecase-copy">Lift vocals or punch up rhythmic beats independently while building clean, compressed 25&ndash;45 Hz sub-octave foundation underneath.</p>
-      </article>
-      <article class="control-card usecase-card">
-        <span class="chain-step">Client-Side Bounce</span>
-        <h3 class="usecase-title">Lossless Studio WAV Export</h3>
-        <p class="usecase-copy">Render full-length stereo masters offline in your browser with true-peak protection, reverb tail capture, and 16-bit TPDF dithering.</p>
-      </article>
     </section>
 
     <!-- Clean Minimal Footer -->
     <footer class="studio-footer">
-      <span>Infinite Audio Labs</span>
+      <span>Infinite Audio Labs &middot; <a href="mailto:Contact.NarwalSoftware@gmail.com" class="inline-link">Contact.NarwalSoftware@gmail.com</a></span>
       <span>&copy; 2026 <strong>Narwal Software Solutions</strong></span>
     </footer>
   </main>
+
+  <!-- Pro Feature Android App Modal -->
+  <div id="pro-modal" class="pro-modal-backdrop" hidden>
+    <div class="pro-modal" role="dialog" aria-modal="true" aria-labelledby="pro-modal-title">
+      <button id="pro-modal-close" type="button" class="pro-modal-x" aria-label="Close modal">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="18" y1="6" x2="6" y2="18"></line>
+          <line x1="6" y1="6" x2="18" y2="18"></line>
+        </svg>
+      </button>
+
+      <div class="pro-modal-app-badge">
+        <img src="assets/logo.png" alt="Infinite Audio Labs App Logo" class="pro-modal-app-logo" />
+        <span class="pro-modal-lock-pill" aria-hidden="true">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+            <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+          </svg>
+        </span>
+      </div>
+
+      <span class="pro-badge" style="align-self:center;">INFINITE AUDIO LABS PRO</span>
+      <h2 id="pro-modal-title" class="pro-modal-title">Unlock This Pro Feature</h2>
+      <p id="pro-modal-desc" class="pro-modal-desc">
+        <strong id="pro-feature-name">This feature</strong> is available in the <strong>Infinite Audio Labs</strong> Android app. Download it from Google Play to unlock the full mobile mastering suite:
+      </p>
+
+      <ul class="pro-modal-list">
+        <li>AI Vocal &amp; Beat Stem Split + Split Vocal/Beat Reverb</li>
+        <li>Phase-Locked Speed (0.50x&ndash;2.00x) &amp; Pitch (&plusmn;12 st)</li>
+        <li>Studio Reverb Profiles, Pre-Delay &amp; Sidechain Ducking</li>
+        <li>De-Clipper, Auto-Loudness, Sub-Mono &amp; A/B Compare</li>
+        <li>24-bit WAV, 320k MP3, Stems &amp; LUFS Mastering Export</li>
+      </ul>
+
+      <div class="pro-modal-actions">
+        <a id="pro-modal-cta" href="https://play.google.com/store/apps/details?id=com.infinite_audio_labs" target="_blank" rel="noopener noreferrer" class="btn btn-primary pro-modal-cta">
+          <span class="playstore-badge" aria-hidden="true">
+            <svg class="playstore-ico" viewBox="0 0 24 24">
+              <path fill="#00D26A" d="M3.7 2.2C4.1 1.9 4.7 1.9 5.4 2.3L16.1 8.8l-2.8 3.2L3.7 2.2z"/>
+              <path fill="#00A0FF" d="M3.7 2.2C3.3 2.5 3 3.1 3 4v16c0 .9.3 1.5.7 1.8L13.3 12 3.7 2.2z"/>
+              <path fill="#FFBC00" d="M16.1 8.8l4.5 2.5c.8.4.8 1 0 1.4l-4.5 2.5L13.3 12l2.8-3.2z"/>
+              <path fill="#FF3A44" d="M13.3 12l2.8 3.2L5.4 21.7c-.7.4-1.3.4-1.7.1L13.3 12z"/>
+            </svg>
+          </span>
+          Download App on Google Play
+        </a>
+        <button id="pro-modal-dismiss" type="button" class="btn pro-modal-cancel">Continue Free Web Studio</button>
+      </div>
+    </div>
+  </div>
 
   <script src="script.js"></script>
 </body>

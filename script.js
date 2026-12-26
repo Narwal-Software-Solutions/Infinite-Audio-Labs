@@ -96,166 +96,97 @@
     }
   `;
 
-  // --- Stage 0: Input Conditioning & Real-Time Cubic Hermite Peak De-Clipper ---
-  const INPUT_CONDITIONER_CORE_SRC = `
-    class InputConditionerCore {
+  // --- Stage 0: Sample-Accurate Stereo Player with 12 Hz DC Guard & -6.02 dBFS Headroom ---
+  const SIMPLE_PLAYER_CORE_SRC = `
+    class SimplePlayerCore {
       constructor(sampleRate) {
         this.sr = sampleRate || 48000;
-        this.lookahead = Math.min(48, Math.max(16, Math.round(0.001 * this.sr)));
-        this.size = 64;
-        this.mask = 63;
-        this.bufL = new Float32Array(this.size);
-        this.bufR = new Float32Array(this.size);
-        this.clipFlagsL = new Uint8Array(this.size);
-        this.clipFlagsR = new Uint8Array(this.size);
-        this.wp = 0;
-        this.prevInL = 0.0;
-        this.prevInR = 0.0;
-
+        this.srcL = null;
+        this.srcR = null;
+        this.srcLen = 0;
+        this.readPos = 0;
+        this.playing = false;
+        this.stopping = false;
+        this.loop = true;
+        this.headroom = 0.5; // -6.02 dBFS exact working headroom
         this.dcCoef = Math.exp(-2.0 * Math.PI * 12.0 / this.sr);
         this.dcXL = 0.0; this.dcYL = 0.0;
         this.dcXR = 0.0; this.dcYR = 0.0;
-
-        this.declipMix = 0.0;
-        this.paramCoef = 1.0 - Math.exp(-1.0 / (0.030 * this.sr));
-        this.makeupSmooth = 1.0;
-        this.makeupAtk = 1.0 - Math.exp(-1.0 / (0.002 * this.sr));
-        this.makeupRel = 1.0 - Math.exp(-1.0 / (0.120 * this.sr));
-        this.clipEvents = 0;
-        this.headroom = 0.5; // -6.02 dBFS exact power-of-2 working headroom
+        this.fadeGain = 0.0;
+        this.fadeStep = 1.0 / Math.max(1, Math.round(0.005 * this.sr));
       }
 
-      declipAt(buf, flags, rp) {
-        if (!flags[rp]) return buf[rp];
-        const mask = this.mask;
-        const maxBack = 14;
-        const maxFwd = Math.max(2, this.lookahead - 2);
-        let back = 0;
-        while (back < maxBack && flags[(rp - back - 1) & mask]) back++;
-        let fwd = 0;
-        while (fwd < maxFwd && flags[(rp + fwd + 1) & mask]) fwd++;
-        const runLen = back + 1 + fwd;
-        if (runLen < 2) return buf[rp];
-
-        const t0 = (rp - back - 1) & mask;
-        const t1 = (rp + fwd + 1) & mask;
-        const y0 = buf[t0];
-        const y1 = buf[t1];
-        const m0 = y0 - buf[(t0 - 1) & mask];
-        const m1 = buf[(t1 + 1) & mask] - y1;
-        const span = runLen + 1;
-        const u = (back + 1) / span;
-        const u2 = u * u;
-        const u3 = u2 * u;
-
-        const h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
-        const h10 = u3 - 2.0 * u2 + u;
-        const h01 = -2.0 * u3 + 3.0 * u2;
-        const h11 = u3 - u2;
-        let rec = h00 * y0 + h10 * span * m0 + h01 * y1 + h11 * span * m1;
-
-        const edgePeak = Math.max(Math.abs(y0), Math.abs(y1), Math.abs(buf[rp]), 0.1);
-        const clampMax = edgePeak * 2.0; // +6 dB stability guard
-        if (rec > clampMax) rec = clampMax;
-        else if (rec < -clampMax) rec = -clampMax;
-        return rec;
+      loadBuffers(left, right) {
+        this.srcL = left;
+        this.srcR = right || left;
+        this.srcLen = left ? left.length : 0;
+        this.seek(0);
       }
 
-      processBlock(inL, inR, outL, outR, targetDeclip) {
-        const len = outL.length;
-        const mask = this.mask;
-        const la = this.lookahead;
-        const dcC = this.dcCoef;
+      seek(samplePos) {
+        this.readPos = Math.max(0, Math.min(Math.max(0, this.srcLen - 1), Math.floor(samplePos || 0)));
+        this.dcXL = 0.0; this.dcYL = 0.0;
+        this.dcXR = 0.0; this.dcYR = 0.0;
+        this.fadeGain = 0.0;
+      }
+
+      renderBlock(outL, outR) {
+        const blockLen = outL.length;
+        if (!this.srcL || this.srcLen === 0 || (!this.playing && this.fadeGain <= 0.0001)) {
+          outL.fill(0);
+          outR.fill(0);
+          return false;
+        }
+
+        const srcL = this.srcL;
+        const srcR = this.srcR;
+        const srcLen = this.srcLen;
         const hr = this.headroom;
+        const dcC = this.dcCoef;
+        let ended = false;
 
-        for (let i = 0; i < len; i++) {
-          this.declipMix += this.paramCoef * (targetDeclip - this.declipMix);
-          const xL = inL[i];
-          const xR = inR[i];
-          const axL = xL < 0 ? -xL : xL;
-          const axR = xR < 0 ? -xR : xR;
-
-          const cL = (axL >= 0.980 || (axL > 0.85 && Math.abs(xL - this.prevInL) < 1e-4)) ? 1 : 0;
-          const cR = (axR >= 0.980 || (axR > 0.85 && Math.abs(xR - this.prevInR) < 1e-4)) ? 1 : 0;
-          this.prevInL = xL;
-          this.prevInR = xR;
-          if (cL || cR) this.clipEvents++;
-
-          this.bufL[this.wp] = xL;
-          this.bufR[this.wp] = xR;
-          this.clipFlagsL[this.wp] = cL;
-          this.clipFlagsR[this.wp] = cR;
-
-          const rp = (this.wp - la) & mask;
-          this.wp = (this.wp + 1) & mask;
-
-          const rawL = this.bufL[rp];
-          const rawR = this.bufR[rp];
-
-          if (this.declipMix <= 0.0005 && targetDeclip <= 0.0005) {
-            outL[i] = rawL * hr;
-            outR[i] = rawR * hr;
-            continue;
+        for (let i = 0; i < blockLen; i++) {
+          if (this.playing && !this.stopping) {
+            if (this.fadeGain < 1.0) this.fadeGain = Math.min(1.0, this.fadeGain + this.fadeStep);
+          } else {
+            if (this.fadeGain > 0.0) this.fadeGain = Math.max(0.0, this.fadeGain - this.fadeStep);
+            if (this.fadeGain <= 0.0001) {
+              this.playing = false;
+              this.stopping = false;
+              outL[i] = 0;
+              outR[i] = 0;
+              continue;
+            }
           }
 
-          let decL = this.declipAt(this.bufL, this.clipFlagsL, rp);
-          let decR = this.declipAt(this.bufR, this.clipFlagsR, rp);
-
-          const dcOutL = decL - this.dcXL + dcC * this.dcYL;
-          this.dcXL = decL; this.dcYL = Math.abs(dcOutL) > 1e-20 ? dcOutL : 0.0;
-          const dcOutR = decR - this.dcXR + dcC * this.dcYR;
-          this.dcXR = decR; this.dcYR = Math.abs(dcOutR) > 1e-20 ? dcOutR : 0.0;
-
-          const pk = Math.max(Math.abs(dcOutL), Math.abs(dcOutR), 1.0);
-          const targetScale = pk > 1.0 ? (0.98 / pk) : 1.0;
-          this.makeupSmooth += (targetScale < this.makeupSmooth ? this.makeupAtk : this.makeupRel) * (targetScale - this.makeupSmooth);
-
-          const restoredL = dcOutL * this.makeupSmooth;
-          const restoredR = dcOutR * this.makeupSmooth;
-          const m = this.declipMix;
-          outL[i] = (rawL + (restoredL - rawL) * m) * hr;
-          outR[i] = (rawR + (restoredR - rawR) * m) * hr;
-        }
-      }
-    }
-  `;
-
-  // --- Stage 2B: Brainworx-style Side-Only LR4 110 Hz Sub-Bass Mono Maker ---
-  const SUB_MONO_CORE_SRC = `
-    ${BIQUAD_DF2T_SRC}
-    class SubMonoMakerCore {
-      constructor(sampleRate) {
-        this.sr = sampleRate || 48000;
-        const Q_BUTT = Math.SQRT1_2;
-        this.sideHp1 = new BiquadDF2T('highpass', 110.0, Q_BUTT, 0, this.sr);
-        this.sideHp2 = new BiquadDF2T('highpass', 110.0, Q_BUTT, 0, this.sr);
-        this.mixSmooth = 0.0;
-        this.paramCoef = 1.0 - Math.exp(-1.0 / (0.030 * this.sr));
-      }
-
-      processBlock(inL, inR, outL, outR, targetMix) {
-        const len = outL.length;
-        if (targetMix <= 0.0005 && this.mixSmooth <= 0.0005) {
-          for (let i = 0; i < len; i++) {
-            outL[i] = inL[i];
-            outR[i] = inR[i];
+          let sL = 0.0, sR = 0.0;
+          if (this.readPos < srcLen) {
+            sL = srcL[this.readPos];
+            sR = srcR[this.readPos];
+            this.readPos++;
+            if (this.readPos >= srcLen && this.loop) {
+              this.readPos = 0;
+            }
+          } else if (this.loop) {
+            this.readPos = 0;
+            sL = srcL[0];
+            sR = srcR[0];
+            this.readPos = 1;
+          } else {
+            ended = true;
+            this.playing = false;
           }
-          return;
+
+          const dcOutL = sL - this.dcXL + dcC * this.dcYL;
+          this.dcXL = sL; this.dcYL = Math.abs(dcOutL) > 1e-20 ? dcOutL : 0.0;
+          const dcOutR = sR - this.dcXR + dcC * this.dcYR;
+          this.dcXR = sR; this.dcYR = Math.abs(dcOutR) > 1e-20 ? dcOutR : 0.0;
+
+          const scale = this.fadeGain * hr;
+          outL[i] = dcOutL * scale;
+          outR[i] = dcOutR * scale;
         }
-        const hp1 = this.sideHp1;
-        const hp2 = this.sideHp2;
-        const pCoef = this.paramCoef;
-        for (let i = 0; i < len; i++) {
-          this.mixSmooth += pCoef * (targetMix - this.mixSmooth);
-          const xL = inL[i];
-          const xR = inR[i];
-          const mid = 0.5 * (xL + xR);
-          const side = 0.5 * (xL - xR);
-          const sideHi = hp2.procL(hp1.procL(side));
-          const sOut = side + (sideHi - side) * this.mixSmooth;
-          outL[i] = mid + sOut;
-          outR[i] = mid - sOut;
-        }
+        return ended;
       }
     }
   `;
@@ -428,1826 +359,6 @@
         return -0.691 + 10.0 * Math.log10(relSum / relCount);
       }
     }
-  `;
-
-  // --- Engine 1: Laroche-Dolson Identity Phase-Locked Spectral Engine ---
-  const PHASE_LOCKED_CORE_SRC = `
-    class PhaseLockedStretchCore {
-      constructor(sampleRate) {
-        this.sr = sampleRate || 48000;
-        this.N = 2048;
-        this.halfN = 1024;
-        this.Hs = 256; // 8x overlap -> sum(hann^2) === 3.0 identically
-
-        this.win = new Float32Array(this.N);
-        for (let i = 0; i < this.N; i++) {
-          this.win[i] = 0.5 * (1.0 - Math.cos((2.0 * Math.PI * i) / this.N));
-        }
-
-        this.bitRev = new Uint16Array(this.N);
-        const bits = 11;
-        for (let i = 0; i < this.N; i++) {
-          let x = i, r = 0;
-          for (let b = 0; b < bits; b++) {
-            r = (r << 1) | (x & 1);
-            x >>= 1;
-          }
-          this.bitRev[i] = r;
-        }
-        this.cosTab = new Float32Array(this.halfN);
-        this.sinTab = new Float32Array(this.halfN);
-        for (let i = 0; i < this.halfN; i++) {
-          const a = (-2.0 * Math.PI * i) / this.N;
-          this.cosTab[i] = Math.cos(a);
-          this.sinTab[i] = Math.sin(a);
-        }
-
-        this.Lr = new Float32Array(this.N);
-        this.Li = new Float32Array(this.N);
-        this.Rr = new Float32Array(this.N);
-        this.Ri = new Float32Array(this.N);
-
-        const bins = this.halfN + 1;
-        this.magM = new Float32Array(bins);
-        this.prevMagM = new Float32Array(bins);
-        this.angM = new Float32Array(bins);
-        this.prevAngM = new Float32Array(bins);
-        this.synthAngM = new Float32Array(bins);
-        this.rot = new Float32Array(bins);
-        this.env = new Float32Array(bins);
-        this.peaks = new Int32Array(bins);
-
-        this.ringSize = 16384;
-        this.ringMask = this.ringSize - 1;
-        this.ringL = new Float32Array(this.ringSize);
-        this.ringR = new Float32Array(this.ringSize);
-        this.olaWrite = 0;
-        this.ringRead = 0.0;
-        this.ringAvail = 0;
-
-        this.srcL = null;
-        this.srcR = null;
-        this.srcLen = 0;
-        this.beatL = null;
-        this.beatR = null;
-        this.vocalL = null;
-        this.vocalR = null;
-        this.hasStems = false;
-        this.hasAllStems = false;
-        this.stemBlockReady = null;
-        this.stemEdgeSamples = Math.max(64, Math.round(0.010 * this.sr));
-        this.stemBlend = 0.0;
-        this.targetBeatGain = 1.0;
-        this.targetVocalGain = 1.0;
-        this.beatGainSmooth = 1.0;
-        this.vocalGainSmooth = 1.0;
-        this.gainCoef = 1.0 - Math.exp(-1.0 / (0.030 * this.sr));
-        this.readPos = 0.0;
-
-        this.playing = false;
-        this.loop = true;
-        this.speed = 1.0;
-        this.pitchOn = false;
-        this.pitchSemitones = 0.0;
-
-        this.avgFlux = 0.0;
-        this.transientCooldown = 0;
-        this.firstFrame = true;
-
-        this.fadeGain = 0.0;
-        this.fadeStep = 1.0 / Math.max(1, Math.round(0.005 * this.sr));
-        this.stopping = false;
-      }
-
-      loadBuffers(left, right) {
-        this.srcL = left;
-        this.srcR = right || left;
-        this.srcLen = left ? left.length : 0;
-        this.beatL = null;
-        this.beatR = null;
-        this.vocalL = null;
-        this.vocalR = null;
-        this.hasStems = false;
-        this.hasAllStems = false;
-        this.stemBlockReady = null;
-        this.stemBlend = 0.0;
-        this.seek(0);
-      }
-
-      loadStems(beatL, beatR, vocalL, vocalR, immediate = false) {
-        if (!beatL || !vocalL || beatL.length !== this.srcLen || vocalL.length !== this.srcLen) return;
-        this.beatL = beatL;
-        this.beatR = beatR || beatL;
-        this.vocalL = vocalL;
-        this.vocalR = vocalR || vocalL;
-        this.hasStems = true;
-        this.hasAllStems = true;
-        this.stemBlockReady = null;
-        this.stemBlend = immediate ? 1.0 : 0.0;
-      }
-
-      patchStems(origStart, beatSliceL, beatSliceR, vocalSliceL, vocalSliceR) {
-        if (!this.srcLen || !beatSliceL || !vocalSliceL) return;
-        if (!this.beatL || this.beatL.length !== this.srcLen) {
-          this.beatL = new Float32Array(this.srcLen);
-          this.beatR = new Float32Array(this.srcLen);
-          this.vocalL = new Float32Array(this.srcLen);
-          this.vocalR = new Float32Array(this.srcLen);
-          this.stemBlockReady = new Uint8Array(Math.ceil(this.srcLen / 1024));
-          this.hasAllStems = false;
-          this.stemBlend = 0.0;
-        }
-        const s = Math.max(0, origStart | 0);
-        const count = Math.min(beatSliceL.length, this.srcLen - s);
-        if (count <= 0) return;
-        this.beatL.set(beatSliceL.subarray(0, count), s);
-        this.beatR.set((beatSliceR || beatSliceL).subarray(0, count), s);
-        this.vocalL.set(vocalSliceL.subarray(0, count), s);
-        this.vocalR.set((vocalSliceR || vocalSliceL).subarray(0, count), s);
-
-        if (this.stemBlockReady) {
-          const bStart = s === 0 ? 0 : Math.ceil(s / 1024);
-          const endIdx = s + count;
-          const bEnd = endIdx >= this.srcLen
-            ? this.stemBlockReady.length
-            : Math.min(this.stemBlockReady.length, Math.floor(endIdx / 1024));
-          for (let b = bStart; b < bEnd; b++) {
-            this.stemBlockReady[b] = 1;
-          }
-        }
-        this.hasStems = true;
-      }
-
-      markAllStemsReady() {
-        if (!this.beatL || !this.vocalL) return;
-        this.hasStems = true;
-        this.hasAllStems = true;
-        this.stemBlockReady = null;
-      }
-
-      stemSampleWeight(idx) {
-        if (!this.hasStems || this.stemBlend <= 0.0001) return 0.0;
-        if (this.hasAllStems || !this.stemBlockReady) return this.stemBlend;
-        const b = idx >> 10;
-        const ready = this.stemBlockReady;
-        if (!ready[b]) return 0.0;
-        const prevOk = b === 0 || ready[b - 1] === 1;
-        const nextOk = (b + 1 >= ready.length) || ready[b + 1] === 1;
-        if (prevOk && nextOk) return this.stemBlend;
-        const local = idx & 1023;
-        const edge = this.stemEdgeSamples;
-        let fade = 1.0;
-        if (!prevOk && local < edge) fade = Math.min(fade, local / edge);
-        if (!nextOk && (1023 - local) < edge) fade = Math.min(fade, (1023 - local) / edge);
-        return this.stemBlend * (fade < 0.0 ? 0.0 : fade);
-      }
-
-      sampleMixL(idx) {
-        const orig = this.srcL[idx];
-        const w = this.stemSampleWeight(idx);
-        if (w <= 0.0001) return orig;
-        const mixed = this.beatL[idx] * this.beatGainSmooth + this.vocalL[idx] * this.vocalGainSmooth;
-        return w >= 0.9999 ? mixed : orig + (mixed - orig) * w;
-      }
-
-      sampleMixR(idx) {
-        const orig = this.srcR[idx];
-        const w = this.stemSampleWeight(idx);
-        if (w <= 0.0001) return orig;
-        const mixed = this.beatR[idx] * this.beatGainSmooth + this.vocalR[idx] * this.vocalGainSmooth;
-        return w >= 0.9999 ? mixed : orig + (mixed - orig) * w;
-      }
-
-      catmullRomMix(isRight, pos, len) {
-        const i1 = Math.floor(pos);
-        const t = pos - i1;
-        const i0 = Math.max(0, i1 - 1);
-        const i2 = Math.min(len - 1, i1 + 1);
-        const i3 = Math.min(len - 1, i1 + 2);
-        const y0 = isRight ? this.sampleMixR(i0) : this.sampleMixL(i0);
-        const y1 = isRight ? this.sampleMixR(i1) : this.sampleMixL(i1);
-        const y2 = isRight ? this.sampleMixR(i2) : this.sampleMixL(i2);
-        const y3 = isRight ? this.sampleMixR(i3) : this.sampleMixL(i3);
-        const a0 = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3;
-        const a1 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
-        const a2 = -0.5 * y0 + 0.5 * y2;
-        return ((a0 * t + a1) * t + a2) * t + y1;
-      }
-
-      seek(samplePos) {
-        this.readPos = Math.max(0, Math.min(Math.max(0, this.srcLen - 1), samplePos));
-        this.resetPV();
-        this.fadeGain = 0.0;
-      }
-
-      resetPV() {
-        this.ringL.fill(0);
-        this.ringR.fill(0);
-        this.olaWrite = 0;
-        this.ringRead = 0.0;
-        this.ringAvail = 0;
-        this.prevMagM.fill(0);
-        this.prevAngM.fill(0);
-        this.synthAngM.fill(0);
-        this.avgFlux = 0.0;
-        this.transientCooldown = 0;
-        this.firstFrame = true;
-      }
-
-      fft(re, im, inverse) {
-        const N = this.N;
-        const bitRev = this.bitRev;
-        for (let i = 0; i < N; i++) {
-          const j = bitRev[i];
-          if (j > i) {
-            let tr = re[i]; re[i] = re[j]; re[j] = tr;
-            let ti = im[i]; im[i] = im[j]; im[j] = ti;
-          }
-        }
-        const cosTab = this.cosTab;
-        const sinTab = this.sinTab;
-        for (let len = 2; len <= N; len <<= 1) {
-          const half = len >> 1;
-          const step = N / len;
-          for (let i = 0; i < N; i += len) {
-            for (let j = 0; j < half; j++) {
-              const idx = j * step;
-              const wr = cosTab[idx];
-              const wi = inverse ? -sinTab[idx] : sinTab[idx];
-              const u = i + j;
-              const v = u + half;
-              const vr = re[v] * wr - im[v] * wi;
-              const vi = re[v] * wi + im[v] * wr;
-              re[v] = re[u] - vr;
-              im[v] = im[u] - vi;
-              re[u] += vr;
-              im[u] += vi;
-            }
-          }
-        }
-        if (inverse) {
-          const invN = 1.0 / N;
-          for (let i = 0; i < N; i++) {
-            re[i] *= invN;
-            im[i] *= invN;
-          }
-        }
-      }
-
-      catmullRom(buf, pos, len) {
-        const i1 = Math.floor(pos);
-        const t = pos - i1;
-        const i0 = i1 > 0 ? i1 - 1 : 0;
-        const i2 = i1 + 1 < len ? i1 + 1 : len - 1;
-        const i3 = i1 + 2 < len ? i1 + 2 : len - 1;
-        const y0 = buf[i0], y1 = buf[i1], y2 = buf[i2], y3 = buf[i3];
-        const a0 = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3;
-        const a1 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
-        const a2 = -0.5 * y0 + 0.5 * y2;
-        return ((a0 * t + a1) * t + a2) * t + y1;
-      }
-
-      catmullRomRing(ring, pos) {
-        const mask = this.ringMask;
-        const i1 = Math.floor(pos);
-        const t = pos - i1;
-        const y0 = ring[(i1 - 1) & mask];
-        const y1 = ring[i1 & mask];
-        const y2 = ring[(i1 + 1) & mask];
-        const y3 = ring[(i1 + 2) & mask];
-        const a0 = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3;
-        const a1 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
-        const a2 = -0.5 * y0 + 0.5 * y2;
-        return ((a0 * t + a1) * t + a2) * t + y1;
-      }
-
-      processSpectralFrame(Ha, P) {
-        const N = this.N;
-        const halfN = this.halfN;
-        const Hs = this.Hs;
-        const srcL = this.srcL;
-        const srcR = this.srcR;
-        const srcLen = this.srcLen;
-        const win = this.win;
-        const Lr = this.Lr, Li = this.Li, Rr = this.Rr, Ri = this.Ri;
-
-        const base = this.readPos;
-        for (let i = 0; i < N; i++) {
-          const p = base + i;
-          if (p >= 0 && p < srcLen - 1) {
-            const idx = Math.floor(p);
-            const f = p - idx;
-            const w = win[i];
-            const sL0 = this.sampleMixL(idx);
-            const sL1 = this.sampleMixL(idx + 1);
-            const sR0 = this.sampleMixR(idx);
-            const sR1 = this.sampleMixR(idx + 1);
-            Lr[i] = (sL0 + f * (sL1 - sL0)) * w;
-            Rr[i] = (sR0 + f * (sR1 - sR0)) * w;
-          } else {
-            Lr[i] = 0;
-            Rr[i] = 0;
-          }
-          Li[i] = 0;
-          Ri[i] = 0;
-        }
-
-        this.readPos += Ha;
-        if (this.readPos >= srcLen) {
-          if (this.loop) {
-            this.readPos = this.readPos % Math.max(1, srcLen);
-          } else {
-            this.readPos = srcLen;
-          }
-        }
-
-        this.fft(Lr, Li, false);
-        this.fft(Rr, Ri, false);
-
-        const magM = this.magM;
-        const prevMagM = this.prevMagM;
-        const angM = this.angM;
-        const prevAngM = this.prevAngM;
-        const synthAngM = this.synthAngM;
-        const rot = this.rot;
-
-        let flux = 0.0;
-        for (let k = 0; k <= halfN; k++) {
-          const mr = 0.5 * (Lr[k] + Rr[k]);
-          const mi = 0.5 * (Li[k] + Ri[k]);
-          const mag = Math.hypot(mr, mi);
-          magM[k] = mag;
-          angM[k] = Math.atan2(mi, mr);
-          if (k >= 16) {
-            const diff = mag - prevMagM[k];
-            if (diff > 0) flux += diff;
-          }
-          prevMagM[k] = mag;
-        }
-
-        if (this.transientCooldown > 0) this.transientCooldown--;
-        const isTransient = !this.firstFrame && this.transientCooldown === 0 && flux > 2.4 * this.avgFlux && flux > 8.0;
-        this.avgFlux = this.avgFlux * 0.85 + flux * 0.15;
-
-        if (this.firstFrame || isTransient) {
-          for (let k = 0; k <= halfN; k++) {
-            synthAngM[k] = angM[k];
-            rot[k] = 0.0;
-            prevAngM[k] = angM[k];
-          }
-          if (isTransient) this.transientCooldown = 4;
-          this.firstFrame = false;
-        } else {
-          let numPeaks = 0;
-          const peaks = this.peaks;
-          for (let k = 2; k <= halfN - 2; k++) {
-            const m = magM[k];
-            if (m > magM[k - 1] && m > magM[k + 1] && m >= magM[k - 2] && m >= magM[k + 2]) {
-              peaks[numPeaks++] = k;
-            }
-          }
-
-          const twoPiOverN = (2.0 * Math.PI) / N;
-          if (numPeaks === 0) {
-            for (let k = 0; k <= halfN; k++) {
-              const expected = twoPiOverN * k * Ha;
-              let dPhi = angM[k] - prevAngM[k] - expected;
-              dPhi -= 2.0 * Math.PI * Math.round(dPhi / (2.0 * Math.PI));
-              const omega = twoPiOverN * k + dPhi / Math.max(1e-6, Ha);
-              synthAngM[k] += omega * Hs;
-              rot[k] = synthAngM[k] - angM[k];
-              prevAngM[k] = angM[k];
-            }
-          } else {
-            for (let pIdx = 0; pIdx < numPeaks; pIdx++) {
-              const p = peaks[pIdx];
-              const expected = twoPiOverN * p * Ha;
-              let dPhi = angM[p] - prevAngM[p] - expected;
-              dPhi -= 2.0 * Math.PI * Math.round(dPhi / (2.0 * Math.PI));
-              const omega = twoPiOverN * p + dPhi / Math.max(1e-6, Ha);
-              synthAngM[p] += omega * Hs;
-              const peakRot = synthAngM[p] - angM[p];
-
-              const startBin = pIdx === 0 ? 0 : ((peaks[pIdx - 1] + p) >> 1) + 1;
-              const endBin = pIdx === numPeaks - 1 ? halfN : ((p + peaks[pIdx + 1]) >> 1);
-              for (let k = startBin; k <= endBin; k++) {
-                rot[k] = peakRot;
-                synthAngM[k] = angM[k] + peakRot;
-                prevAngM[k] = angM[k];
-              }
-            }
-          }
-        }
-
-        const doFormant = Math.abs(P - 1.0) > 0.005;
-        const env = this.env;
-        if (doFormant) {
-          const winHalf = 8;
-          let acc = 0;
-          for (let k = 0; k <= winHalf && k <= halfN; k++) acc += magM[k];
-          for (let k = 0; k <= halfN; k++) {
-            const addIdx = k + winHalf;
-            const subIdx = k - winHalf - 1;
-            if (addIdx <= halfN && k > 0) acc += magM[addIdx];
-            if (subIdx >= 0) acc -= magM[subIdx];
-            const count = Math.min(halfN, k + winHalf) - Math.max(0, k - winHalf) + 1;
-            env[k] = acc / count;
-          }
-        }
-
-        for (let k = 0; k <= halfN; k++) {
-          const c = Math.cos(rot[k]);
-          const s = Math.sin(rot[k]);
-          let scale = 1.0;
-          if (doFormant && k > 2) {
-            const targetK = Math.min(halfN, Math.max(0, Math.round(k * P)));
-            let r = env[targetK] / (env[k] + 1e-6);
-            if (r < 0.4) r = 0.4;
-            else if (r > 2.5) r = 2.5;
-            scale = 0.3 + 0.7 * r;
-          }
-
-          const lr = (Lr[k] * c - Li[k] * s) * scale;
-          const li = (Lr[k] * s + Li[k] * c) * scale;
-          const rr = (Rr[k] * c - Ri[k] * s) * scale;
-          const ri = (Rr[k] * s + Ri[k] * c) * scale;
-
-          Lr[k] = lr; Li[k] = li;
-          Rr[k] = rr; Ri[k] = ri;
-
-          if (k > 0 && k < halfN) {
-            const mk = N - k;
-            Lr[mk] = lr; Li[mk] = -li;
-            Rr[mk] = rr; Ri[mk] = -ri;
-          }
-        }
-
-        this.fft(Lr, Li, true);
-        this.fft(Rr, Ri, true);
-
-        const invNorm = 1.0 / 3.0;
-        const ringL = this.ringL;
-        const ringR = this.ringR;
-        const mask = this.ringMask;
-        const wBase = this.olaWrite;
-        for (let i = 0; i < N; i++) {
-          const idx = (wBase + i) & mask;
-          const w = win[i] * invNorm;
-          ringL[idx] += Lr[i] * w;
-          ringR[idx] += Rr[i] * w;
-        }
-        const clearStart = (wBase + N) & mask;
-        for (let i = 0; i < Hs; i++) {
-          const idx = (clearStart + i) & mask;
-          ringL[idx] = 0;
-          ringR[idx] = 0;
-        }
-        this.olaWrite = (wBase + Hs) & mask;
-        this.ringAvail += Hs;
-      }
-
-      renderBlock(outL, outR) {
-        const blockLen = outL.length;
-        if (!this.srcL || this.srcLen === 0 || (!this.playing && this.fadeGain <= 0.0001)) {
-          outL.fill(0);
-          outR.fill(0);
-          return false;
-        }
-
-        const S = this.speed;
-        const P = this.pitchOn ? Math.pow(2.0, this.pitchSemitones / 12.0) : 1.0;
-        const isBypass = Math.abs(S - 1.0) < 0.001 && Math.abs(P - 1.0) < 0.001;
-        const isPureResample = !isBypass && this.pitchOn && Math.abs(S - P) < 0.002;
-        const srcL = this.srcL;
-        const srcR = this.srcR;
-        const srcLen = this.srcLen;
-
-        let ended = false;
-
-        for (let i = 0; i < blockLen; i++) {
-          if (this.hasStems && this.stemBlend < 1.0) {
-            this.stemBlend = Math.min(1.0, this.stemBlend + this.gainCoef * 2.0);
-          }
-          this.beatGainSmooth += this.gainCoef * (this.targetBeatGain - this.beatGainSmooth);
-          this.vocalGainSmooth += this.gainCoef * (this.targetVocalGain - this.vocalGainSmooth);
-
-          if (this.playing && !this.stopping) {
-            if (this.fadeGain < 1.0) {
-              this.fadeGain = Math.min(1.0, this.fadeGain + this.fadeStep);
-            }
-          } else {
-            if (this.fadeGain > 0.0) {
-              this.fadeGain = Math.max(0.0, this.fadeGain - this.fadeStep);
-            }
-            if (this.fadeGain <= 0.0001) {
-              this.playing = false;
-              this.stopping = false;
-              outL[i] = 0;
-              outR[i] = 0;
-              continue;
-            }
-          }
-
-          let sL = 0, sR = 0;
-
-          if (isBypass) {
-            const idx = Math.floor(this.readPos);
-            if (idx < srcLen) {
-              sL = this.sampleMixL(idx);
-              sR = this.sampleMixR(idx);
-              this.readPos += 1.0;
-            } else if (this.loop) {
-              this.readPos = 0;
-              sL = this.sampleMixL(0);
-              sR = this.sampleMixR(0);
-            } else {
-              ended = true;
-              this.playing = false;
-            }
-          } else if (isPureResample) {
-            if (this.readPos < srcLen - 1) {
-              sL = this.catmullRomMix(false, this.readPos, srcLen);
-              sR = this.catmullRomMix(true, this.readPos, srcLen);
-              this.readPos += S;
-            } else if (this.loop) {
-              this.readPos = this.readPos % Math.max(1, srcLen);
-            } else {
-              ended = true;
-              this.playing = false;
-            }
-          } else {
-            const Ha = this.Hs * (S / P);
-            while (this.ringAvail < this.N + 16) {
-              if (this.readPos >= srcLen && !this.loop) {
-                ended = true;
-                break;
-              }
-              this.processSpectralFrame(Ha, P);
-            }
-            if (Math.abs(P - 1.0) < 0.001) {
-              const idx = Math.floor(this.ringRead) & this.ringMask;
-              sL = this.ringL[idx];
-              sR = this.ringR[idx];
-              this.ringRead += 1.0;
-              this.ringAvail -= 1.0;
-            } else {
-              sL = this.catmullRomRing(this.ringL, this.ringRead);
-              sR = this.catmullRomRing(this.ringR, this.ringRead);
-              this.ringRead += P;
-              this.ringAvail -= P;
-            }
-            if (ended && this.ringAvail <= 0) {
-              this.playing = false;
-            }
-          }
-
-          outL[i] = sL * this.fadeGain;
-          outR[i] = sR * this.fadeGain;
-        }
-
-        return ended;
-      }
-    }
-  `;
-
-  // --- Engine 2: Studio-Grade Upload-Time Neural Vocal/Beat Separation Worker (UVR MDX-Net ONNX) ---
-  // Runs in a dedicated Web Worker using onnxruntime-web (WebGPU with automatic WASM fallback),
-  // 44.1 kHz windowed-sinc resampling, N=7680 15x512 mixed-radix STFT/iSTFT, 50% Hann OLA chunking,
-  // browser Cache API / IndexedDB persistence, and exact residual derivation (Beat = Original - Vocal).
-  const STEM_WORKER_SRC = `
-    'use strict';
-
-    const ORT_BASE = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
-    const MODEL_CANDIDATES = [
-      {
-        name: 'UVR-MDX-NET-Voc_FT',
-        url: 'https://huggingface.co/Politrees/UVR_resources/resolve/main/models/MDXNet/UVR-MDX-NET-Voc_FT.onnx',
-        compensate: 1.021
-      },
-      {
-        name: 'Kim_Vocal_2',
-        url: 'https://huggingface.co/Politrees/UVR_resources/resolve/main/models/MDXNet/Kim_Vocal_2.onnx',
-        compensate: 1.009
-      }
-    ];
-
-    const TARGET_SR = 44100;
-    const N_FFT = 7680;
-    const HOP = 1024;
-    const DIM_F = 3072;
-    const DIM_T = 256;
-    const TRIM = N_FFT >> 1; // 3840
-    const CHUNK_SAMPLES = HOP * (DIM_T - 1); // 261120
-    const PAD_LEN = CHUNK_SAMPLES + 2 * TRIM; // 268800
-    const CACHE_NAME = 'infinite-audio-labs-models-v1';
-    const OVERLAP_RATIO = 0.10;
-    const CHUNK_SPEC_LEN = 4 * DIM_F * DIM_T;
-
-    let ort = null;
-    let cachedSession = null;
-    let cachedModelMeta = null;
-    let sessionInitPromise = null;
-    let activeProvider = 'CPU 1-Thread';
-    let activeEngine = 'WASM';
-    let activeThreads = 1;
-    let activeInferencePromise = null;
-    let gpuLimitsInfo = { maxBufferSize: 0, maxStorageBufferBindingSize: 0, maxComputeWorkgroupStorageSize: 0, hasF16: false, vendor: '', arch: '', isIntegratedIntel: false };
-    let runtimeInfo = { crossOriginIsolated: false, isMobile: false, os: 'Unknown', platformLabel: 'Desktop', deviceMemory: 8, cores: 2 };
-
-    // Fast Good-Thomas 3x5 PFA + 512-pt Radix-2 FFT7680 (7680 = 15 * 512)
-    class FFT7680 {
-      constructor() {
-        this.bitRev = new Uint16Array(512);
-        for (let i = 0; i < 512; i++) {
-          let x = i, r = 0;
-          for (let b = 0; b < 9; b++) { r = (r << 1) | (x & 1); x >>= 1; }
-          this.bitRev[i] = r;
-        }
-        this.cos512 = new Float64Array(256);
-        this.sin512 = new Float64Array(256);
-        for (let i = 0; i < 256; i++) {
-          const a = (-2 * Math.PI * i) / 512;
-          this.cos512[i] = Math.cos(a);
-          this.sin512[i] = Math.sin(a);
-        }
-        this.twRe = new Float64Array(15 * 512);
-        this.twIm = new Float64Array(15 * 512);
-        for (let k1 = 0; k1 < 15; k1++) {
-          for (let n2 = 0; n2 < 512; n2++) {
-            const a = (-2 * Math.PI * k1 * n2) / 7680;
-            this.twRe[k1 * 512 + n2] = Math.cos(a);
-            this.twIm[k1 * 512 + n2] = Math.sin(a);
-          }
-        }
-        this.subRe = new Float64Array(15 * 512);
-        this.subIm = new Float64Array(15 * 512);
-      }
-
-      fft512Offset(re, im, off, sign) {
-        const bitRev = this.bitRev;
-        for (let i = 0; i < 512; i++) {
-          const j = bitRev[i];
-          if (j > i) {
-            const oi = off + i, oj = off + j;
-            const tr = re[oi]; re[oi] = re[oj]; re[oj] = tr;
-            const ti = im[oi]; im[oi] = im[oj]; im[oj] = ti;
-          }
-        }
-        const cos = this.cos512, sin = this.sin512;
-        for (let size = 2; size <= 512; size <<= 1) {
-          const half = size >> 1;
-          const step = 512 / size;
-          for (let start = 0; start < 512; start += size) {
-            const base = off + start;
-            for (let k = 0; k < half; k++) {
-              const wr = cos[k * step];
-              const wi = sign * sin[k * step];
-              const i0 = base + k, i1 = i0 + half;
-              const tr = re[i1] * wr - im[i1] * wi;
-              const ti = re[i1] * wi + im[i1] * wr;
-              re[i1] = re[i0] - tr;
-              im[i1] = im[i0] - ti;
-              re[i0] += tr;
-              im[i0] += ti;
-            }
-          }
-        }
-      }
-
-      transform(re, im, inverse) {
-        const sign = inverse ? -1 : 1;
-        const subRe = this.subRe, subIm = this.subIm;
-        const twRe = this.twRe, twIm = this.twIm;
-        const S3 = -sign * 0.86602540378443864676;
-        const s5_1 = -sign * 0.95105651629515357212;
-        const s5_2 = -sign * 0.58778525229247312917;
-        const c1 = 0.30901699437494742410;
-        const c2 = -0.80901699437494742410;
-
-        for (let n2 = 0; n2 < 512; n2++) {
-          let a0r, a0i, a1r, a1i, a2r, a2i, tr, ti, ur, ui;
-          a0r = re[n2]; a0i = im[n2]; a1r = re[2560 + n2]; a1i = im[2560 + n2]; a2r = re[5120 + n2]; a2i = im[5120 + n2];
-          tr = a1r + a2r; ti = a1i + a2i;
-          const g00r = a0r + tr, g00i = a0i + ti;
-          ur = a0r - 0.5 * tr; ui = a0i - 0.5 * ti;
-          const d0r = (a1r - a2r) * S3, d0i = (a1i - a2i) * S3;
-          const g10r = ur - d0i, g10i = ui + d0r;
-          const g20r = ur + d0i, g20i = ui - d0r;
-
-          a0r = re[1536 + n2]; a0i = im[1536 + n2]; a1r = re[4096 + n2]; a1i = im[4096 + n2]; a2r = re[6656 + n2]; a2i = im[6656 + n2];
-          tr = a1r + a2r; ti = a1i + a2i;
-          const g01r = a0r + tr, g01i = a0i + ti;
-          ur = a0r - 0.5 * tr; ui = a0i - 0.5 * ti;
-          const d1r = (a1r - a2r) * S3, d1i = (a1i - a2i) * S3;
-          const g11r = ur - d1i, g11i = ui + d1r;
-          const g21r = ur + d1i, g21i = ui - d1r;
-
-          a0r = re[3072 + n2]; a0i = im[3072 + n2]; a1r = re[5632 + n2]; a1i = im[5632 + n2]; a2r = re[512 + n2]; a2i = im[512 + n2];
-          tr = a1r + a2r; ti = a1i + a2i;
-          const g02r = a0r + tr, g02i = a0i + ti;
-          ur = a0r - 0.5 * tr; ui = a0i - 0.5 * ti;
-          const d2r = (a1r - a2r) * S3, d2i = (a1i - a2i) * S3;
-          const g12r = ur - d2i, g12i = ui + d2r;
-          const g22r = ur + d2i, g22i = ui - d2r;
-
-          a0r = re[4608 + n2]; a0i = im[4608 + n2]; a1r = re[7168 + n2]; a1i = im[7168 + n2]; a2r = re[2048 + n2]; a2i = im[2048 + n2];
-          tr = a1r + a2r; ti = a1i + a2i;
-          const g03r = a0r + tr, g03i = a0i + ti;
-          ur = a0r - 0.5 * tr; ui = a0i - 0.5 * ti;
-          const d3r = (a1r - a2r) * S3, d3i = (a1i - a2i) * S3;
-          const g13r = ur - d3i, g13i = ui + d3r;
-          const g23r = ur + d3i, g23i = ui - d3r;
-
-          a0r = re[6144 + n2]; a0i = im[6144 + n2]; a1r = re[1024 + n2]; a1i = im[1024 + n2]; a2r = re[3584 + n2]; a2i = im[3584 + n2];
-          tr = a1r + a2r; ti = a1i + a2i;
-          const g04r = a0r + tr, g04i = a0i + ti;
-          ur = a0r - 0.5 * tr; ui = a0i - 0.5 * ti;
-          const d4r = (a1r - a2r) * S3, d4i = (a1i - a2i) * S3;
-          const g14r = ur - d4i, g14i = ui + d4r;
-          const g24r = ur + d4i, g24i = ui - d4r;
-
-          let t1r, t1i, t2r, t2i, t3r, t3i, t4r, t4i, m1r, m1i, m2r, m2i, o0r, o0i, o1r, o1i, o2r, o2i, o3r, o3i, o4r, o4i, idx;
-
-          t1r = g01r + g04r; t1i = g01i + g04i; t2r = g02r + g03r; t2i = g02i + g03i;
-          t3r = g01r - g04r; t3i = g01i - g04i; t4r = g02r - g03r; t4i = g02i - g03i;
-          o0r = g00r + t1r + t2r; o0i = g00i + t1i + t2i;
-          m1r = g00r + c1 * t1r + c2 * t2r; m1i = g00i + c1 * t1i + c2 * t2i;
-          m2r = g00r + c2 * t1r + c1 * t2r; m2i = g00i + c2 * t1i + c1 * t2i;
-          tr = s5_1 * t3r + s5_2 * t4r; ti = s5_1 * t3i + s5_2 * t4i;
-          o1r = m1r - ti; o1i = m1i + tr; o4r = m1r + ti; o4i = m1i - tr;
-          tr = s5_2 * t3r - s5_1 * t4r; ti = s5_2 * t3i - s5_1 * t4i;
-          o2r = m2r - ti; o2i = m2i + tr; o3r = m2r + ti; o3i = m2i - tr;
-          subRe[n2] = o0r; subIm[n2] = o0i;
-          idx = 3072 + n2; subRe[idx] = o1r * twRe[idx] - o1i * (sign * twIm[idx]); subIm[idx] = o1r * (sign * twIm[idx]) + o1i * twRe[idx];
-          idx = 6144 + n2; subRe[idx] = o2r * twRe[idx] - o2i * (sign * twIm[idx]); subIm[idx] = o2r * (sign * twIm[idx]) + o2i * twRe[idx];
-          idx = 1536 + n2; subRe[idx] = o3r * twRe[idx] - o3i * (sign * twIm[idx]); subIm[idx] = o3r * (sign * twIm[idx]) + o3i * twRe[idx];
-          idx = 4608 + n2; subRe[idx] = o4r * twRe[idx] - o4i * (sign * twIm[idx]); subIm[idx] = o4r * (sign * twIm[idx]) + o4i * twRe[idx];
-
-          t1r = g11r + g14r; t1i = g11i + g14i; t2r = g12r + g13r; t2i = g12i + g13i;
-          t3r = g11r - g14r; t3i = g11i - g14i; t4r = g12r - g13r; t4i = g12i - g13i;
-          o0r = g10r + t1r + t2r; o0i = g10i + t1i + t2i;
-          m1r = g10r + c1 * t1r + c2 * t2r; m1i = g10i + c1 * t1i + c2 * t2i;
-          m2r = g10r + c2 * t1r + c1 * t2r; m2i = g10i + c2 * t1i + c1 * t2i;
-          tr = s5_1 * t3r + s5_2 * t4r; ti = s5_1 * t3i + s5_2 * t4i;
-          o1r = m1r - ti; o1i = m1i + tr; o4r = m1r + ti; o4i = m1i - tr;
-          tr = s5_2 * t3r - s5_1 * t4r; ti = s5_2 * t3i - s5_1 * t4i;
-          o2r = m2r - ti; o2i = m2i + tr; o3r = m2r + ti; o3i = m2i - tr;
-          idx = 5120 + n2; subRe[idx] = o0r * twRe[idx] - o0i * (sign * twIm[idx]); subIm[idx] = o0r * (sign * twIm[idx]) + o0i * twRe[idx];
-          idx = 512  + n2; subRe[idx] = o1r * twRe[idx] - o1i * (sign * twIm[idx]); subIm[idx] = o1r * (sign * twIm[idx]) + o1i * twRe[idx];
-          idx = 3584 + n2; subRe[idx] = o2r * twRe[idx] - o2i * (sign * twIm[idx]); subIm[idx] = o2r * (sign * twIm[idx]) + o2i * twRe[idx];
-          idx = 6656 + n2; subRe[idx] = o3r * twRe[idx] - o3i * (sign * twIm[idx]); subIm[idx] = o3r * (sign * twIm[idx]) + o3i * twRe[idx];
-          idx = 2048 + n2; subRe[idx] = o4r * twRe[idx] - o4i * (sign * twIm[idx]); subIm[idx] = o4r * (sign * twIm[idx]) + o4i * twRe[idx];
-
-          t1r = g21r + g24r; t1i = g21i + g24i; t2r = g22r + g23r; t2i = g22i + g23i;
-          t3r = g21r - g24r; t3i = g21i - g24i; t4r = g22r - g23r; t4i = g22i - g23i;
-          o0r = g20r + t1r + t2r; o0i = g20i + t1i + t2i;
-          m1r = g20r + c1 * t1r + c2 * t2r; m1i = g20i + c1 * t1i + c2 * t2i;
-          m2r = g20r + c2 * t1r + c1 * t2r; m2i = g20i + c2 * t1i + c1 * t2i;
-          tr = s5_1 * t3r + s5_2 * t4r; ti = s5_1 * t3i + s5_2 * t4i;
-          o1r = m1r - ti; o1i = m1i + tr; o4r = m1r + ti; o4i = m1i - tr;
-          tr = s5_2 * t3r - s5_1 * t4r; ti = s5_2 * t3i - s5_1 * t4i;
-          o2r = m2r - ti; o2i = m2i + tr; o3r = m2r + ti; o3i = m2i - tr;
-          idx = 2560 + n2; subRe[idx] = o0r * twRe[idx] - o0i * (sign * twIm[idx]); subIm[idx] = o0r * (sign * twIm[idx]) + o0i * twRe[idx];
-          idx = 5632 + n2; subRe[idx] = o1r * twRe[idx] - o1i * (sign * twIm[idx]); subIm[idx] = o1r * (sign * twIm[idx]) + o1i * twRe[idx];
-          idx = 1024 + n2; subRe[idx] = o2r * twRe[idx] - o2i * (sign * twIm[idx]); subIm[idx] = o2r * (sign * twIm[idx]) + o2i * twRe[idx];
-          idx = 4096 + n2; subRe[idx] = o3r * twRe[idx] - o3i * (sign * twIm[idx]); subIm[idx] = o3r * (sign * twIm[idx]) + o3i * twRe[idx];
-          idx = 7168 + n2; subRe[idx] = o4r * twRe[idx] - o4i * (sign * twIm[idx]); subIm[idx] = o4r * (sign * twIm[idx]) + o4i * twRe[idx];
-        }
-
-        for (let k1 = 0; k1 < 15; k1++) {
-          const off = k1 * 512;
-          this.fft512Offset(subRe, subIm, off, sign);
-          for (let k2 = 0; k2 < 512; k2++) {
-            const outIdx = k2 * 15 + k1;
-            re[outIdx] = subRe[off + k2];
-            im[outIdx] = subIm[off + k2];
-          }
-        }
-
-        if (inverse) {
-          const inv = 1.0 / 7680.0;
-          for (let i = 0; i < 7680; i++) {
-            re[i] *= inv;
-            im[i] *= inv;
-          }
-        }
-      }
-    }
-
-    const fft = new FFT7680();
-    const hannN = new Float64Array(N_FFT);
-    for (let i = 0; i < N_FFT; i++) {
-      hannN[i] = 0.5 * (1.0 - Math.cos((2.0 * Math.PI * i) / N_FFT));
-    }
-    const chunkHann = new Float32Array(CHUNK_SAMPLES);
-    for (let i = 0; i < CHUNK_SAMPLES; i++) {
-      chunkHann[i] = 0.5 * (1.0 - Math.cos((2.0 * Math.PI * i) / CHUNK_SAMPLES));
-    }
-
-    // Cached 1024-phase x 12-tap Blackman-windowed Sinc resampler
-    const RESAMP_PHASES = 1024;
-    const RESAMP_TAPS = 12;
-    const RESAMP_HALF = RESAMP_TAPS >> 1;
-    const resampleTableCache = new Map();
-    function buildResampleTable(cutoff) {
-      const key = cutoff.toFixed(6);
-      const cached = resampleTableCache.get(key);
-      if (cached) return cached;
-      const tab = new Float32Array(RESAMP_PHASES * RESAMP_TAPS);
-      for (let p = 0; p < RESAMP_PHASES; p++) {
-        const frac = p / RESAMP_PHASES;
-        let wSum = 0.0;
-        const base = p * RESAMP_TAPS;
-        for (let t = 0; t < RESAMP_TAPS; t++) {
-          const dx = frac - (t - RESAMP_HALF + 1);
-          const xNorm = dx / RESAMP_HALF;
-          let w = 0.0;
-          if (Math.abs(xNorm) < 1.0) {
-            const bWin = 0.42 + 0.50 * Math.cos(Math.PI * xNorm) + 0.08 * Math.cos(2.0 * Math.PI * xNorm);
-            const ax = dx * cutoff;
-            const sinc = Math.abs(ax) < 1e-6 ? 1.0 : Math.sin(Math.PI * ax) / (Math.PI * ax);
-            w = sinc * bWin;
-          }
-          tab[base + t] = w;
-          wSum += w;
-        }
-        const inv = wSum > 1e-8 ? (1.0 / wSum) : 1.0;
-        for (let t = 0; t < RESAMP_TAPS; t++) tab[base + t] *= inv;
-      }
-      resampleTableCache.set(key, tab);
-      return tab;
-    }
-
-    function resampleSinc(input, srcRate, dstRate, targetLen) {
-      if (srcRate === dstRate && input.length === targetLen) {
-        return new Float32Array(input);
-      }
-      const inLen = input.length;
-      const out = new Float32Array(targetLen);
-      const ratio = srcRate / dstRate;
-      const cutoff = Math.min(1.0, dstRate / srcRate) * 0.96;
-      const tab = buildResampleTable(cutoff);
-
-      for (let i = 0; i < targetLen; i++) {
-        const pos = i * ratio;
-        const i0 = Math.floor(pos);
-        const pIdx = Math.min(RESAMP_PHASES - 1, Math.floor((pos - i0) * RESAMP_PHASES));
-        const tBase = pIdx * RESAMP_TAPS;
-        const jStart = i0 - RESAMP_HALF + 1;
-        let sum = 0.0;
-        if (jStart >= 0 && jStart + RESAMP_TAPS <= inLen) {
-          for (let t = 0; t < RESAMP_TAPS; t++) sum += input[jStart + t] * tab[tBase + t];
-        } else {
-          for (let t = 0; t < RESAMP_TAPS; t++) {
-            const j = jStart + t;
-            if (j >= 0 && j < inLen) sum += input[j] * tab[tBase + t];
-          }
-        }
-        out[i] = sum;
-      }
-      return out;
-    }
-
-    function resampleSincSlice(accL, accR, div, trimOff, len44k, postScale, origStart, origEnd, srcRate, dstRate) {
-      const outLen = Math.max(0, origEnd - origStart);
-      const outL = new Float32Array(outLen);
-      const outR = new Float32Array(outLen);
-      if (outLen === 0) return { vocalL: outL, vocalR: outR };
-
-      if (srcRate === dstRate && len44k >= origEnd) {
-        for (let i = 0; i < outLen; i++) {
-          const p = trimOff + origStart + i;
-          const d = div[p];
-          if (d > 1e-6) {
-            const s = postScale / d;
-            outL[i] = accL[p] * s;
-            outR[i] = accR[p] * s;
-          }
-        }
-        return { vocalL: outL, vocalR: outR };
-      }
-
-      const ratio = srcRate / dstRate;
-      const cutoff = Math.min(1.0, dstRate / srcRate) * 0.96;
-      const tab = buildResampleTable(cutoff);
-
-      for (let i = 0; i < outLen; i++) {
-        const pos = (origStart + i) * ratio;
-        const i0 = Math.floor(pos);
-        const pIdx = Math.min(RESAMP_PHASES - 1, Math.floor((pos - i0) * RESAMP_PHASES));
-        const tBase = pIdx * RESAMP_TAPS;
-        const jStart = i0 - RESAMP_HALF + 1;
-        let sumL = 0.0;
-        let sumR = 0.0;
-        for (let t = 0; t < RESAMP_TAPS; t++) {
-          const j = jStart + t;
-          if (j >= 0 && j < len44k) {
-            const p = trimOff + j;
-            const d = div[p];
-            if (d > 1e-6) {
-              const coeff = (postScale / d) * tab[tBase + t];
-              sumL += accL[p] * coeff;
-              sumR += accR[p] * coeff;
-            }
-          }
-        }
-        outL[i] = sumL;
-        outR[i] = sumR;
-      }
-      return { vocalL: outL, vocalR: outR };
-    }
-
-    function openIdb() {
-      return new Promise((resolve, reject) => {
-        if (typeof indexedDB === 'undefined') return reject(new Error('No IndexedDB'));
-        const req = indexedDB.open('infinite-audio-labs-idb', 1);
-        req.onupgradeneeded = () => {
-          const db = req.result;
-          if (!db.objectStoreNames.contains('models')) db.createObjectStore('models');
-        };
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error);
-      });
-    }
-
-    async function readCachedModel(url) {
-      if (typeof caches !== 'undefined') {
-        try {
-          const cache = await caches.open(CACHE_NAME);
-          const match = await cache.match(url);
-          if (match) return await match.arrayBuffer();
-        } catch (_) {}
-      }
-      try {
-        const db = await openIdb();
-        return await new Promise((resolve, reject) => {
-          const tx = db.transaction('models', 'readonly');
-          const req = tx.objectStore('models').get(url);
-          req.onsuccess = () => resolve(req.result || null);
-          req.onerror = () => reject(req.error);
-        });
-      } catch (_) {
-        return null;
-      }
-    }
-
-    async function writeCachedModel(url, buffer) {
-      if (typeof caches !== 'undefined') {
-        try {
-          const cache = await caches.open(CACHE_NAME);
-          await cache.put(url, new Response(buffer, {
-            headers: { 'Content-Type': 'application/octet-stream' }
-          }));
-          return;
-        } catch (_) {}
-      }
-      try {
-        const db = await openIdb();
-        await new Promise((resolve, reject) => {
-          const tx = db.transaction('models', 'readwrite');
-          const req = tx.objectStore('models').put(buffer, url);
-          req.onsuccess = () => resolve();
-          req.onerror = () => reject(req.error);
-        });
-      } catch (_) {}
-    }
-
-    async function fetchModelWithProgress(candidate, jobId) {
-      const cached = await readCachedModel(candidate.url);
-      if (cached && cached.byteLength > 1000000) {
-        self.postMessage({ type: 'progress', jobId, phase: 'model', pct: 100, detail: 'Loaded cached ' + candidate.name });
-        return cached;
-      }
-
-      const res = await fetch(candidate.url, { mode: 'cors' });
-      if (!res.ok) throw new Error('HTTP ' + res.status + ' fetching ' + candidate.name);
-
-      const total = parseInt(res.headers.get('Content-Length') || '0', 10);
-      let buf;
-      if (res.body && res.body.getReader) {
-        const reader = res.body.getReader();
-        const chunks = [];
-        let received = 0;
-        while (true) {
-          const step = await reader.read();
-          if (step.done) break;
-          chunks.push(step.value);
-          received += step.value.byteLength;
-          const pct = total > 0 ? Math.min(99, Math.round((received / total) * 100)) : 50;
-          const mb = (received / (1024 * 1024)).toFixed(1);
-          const totMb = total > 0 ? (total / (1024 * 1024)).toFixed(1) : '?';
-          self.postMessage({
-            type: 'progress',
-            jobId,
-            phase: 'download',
-            pct,
-            detail: 'Downloading Vocal AI Model (' + mb + '/' + totMb + ' MB)'
-          });
-        }
-        const merged = new Uint8Array(received);
-        let offset = 0;
-        for (let i = 0; i < chunks.length; i++) {
-          merged.set(chunks[i], offset);
-          offset += chunks[i].byteLength;
-        }
-        buf = merged.buffer;
-      } else {
-        buf = await res.arrayBuffer();
-      }
-
-      await writeCachedModel(candidate.url, buf);
-      return buf;
-    }
-
-    function computeTargetThreads() {
-      const isolated = Boolean((typeof self !== 'undefined' && self.crossOriginIsolated) || runtimeInfo.crossOriginIsolated);
-      const cores = Math.max(1, (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || runtimeInfo.cores || 2);
-      if (!isolated) return 1;
-      const devMem = runtimeInfo.deviceMemory || (typeof navigator !== 'undefined' && navigator.deviceMemory) || 8;
-      const isMobile = Boolean(runtimeInfo.isMobile) || devMem <= 4;
-      return isMobile
-        ? Math.min(Math.max(2, Math.floor(cores * 0.75)), 4)
-        : Math.min(Math.max(2, cores - 2), 6);
-    }
-
-    function cpuLabel(threads) {
-      return threads > 1 ? ('CPU ' + threads + '-Thread WASM') : 'CPU 1-Thread WASM';
-    }
-
-    async function probeWebGPU() {
-      if (typeof navigator === 'undefined' || !navigator.gpu) return null;
-      try {
-        const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
-        if (!adapter) return null;
-        const limits = adapter.limits || {};
-        const maxBuf = limits.maxBufferSize || 0;
-        const maxStorage = limits.maxStorageBufferBindingSize || 0;
-        const maxWg = limits.maxComputeWorkgroupStorageSize || 0;
-        if (maxBuf < 64 * 1024 * 1024 || maxStorage < 64 * 1024 * 1024) {
-          console.warn('[NeuralStemWorker] WebGPU adapter limits too low:', maxBuf, maxStorage);
-          return null;
-        }
-        const info = adapter.info || {};
-        const vendor = String(info.vendor || '').toLowerCase();
-        const arch = String(info.architecture || '').toLowerCase();
-        const desc = String(info.description || '').toLowerCase();
-        const isIntegratedIntel = vendor.includes('intel') || arch.includes('gen-') || desc.includes('intel');
-        gpuLimitsInfo = {
-          maxBufferSize: maxBuf,
-          maxStorageBufferBindingSize: maxStorage,
-          maxComputeWorkgroupStorageSize: maxWg,
-          hasF16: Boolean(adapter.features && adapter.features.has('shader-f16')),
-          vendor,
-          arch,
-          isIntegratedIntel
-        };
-        return adapter;
-      } catch (_) {
-        return null;
-      }
-    }
-
-    function modelBatchLimit(session) {
-      try {
-        const metaMap = session.inputMetadata;
-        const inName = session.inputNames && session.inputNames[0];
-        let dims = null;
-        if (Array.isArray(metaMap) && metaMap[0]) {
-          dims = metaMap[0].dimensions || metaMap[0].shape || null;
-        } else if (metaMap && inName && metaMap[inName]) {
-          dims = metaMap[inName].dimensions || metaMap[inName].shape || null;
-        }
-        if (Array.isArray(dims) && dims.length > 0 && typeof dims[0] === 'number' && dims[0] > 0) {
-          return dims[0];
-        }
-      } catch (_) {}
-      return 4;
-    }
-
-    async function runSmokeCheck(session) {
-      const inName = session.inputNames[0];
-      const outName = session.outputNames[0];
-      const zeros = new Float32Array(CHUNK_SPEC_LEN);
-      const smokeIn = new ort.Tensor('float32', zeros, [1, 4, DIM_F, DIM_T]);
-      let smokeOut = null;
-      try {
-        const res = await session.run({ [inName]: smokeIn });
-        smokeOut = res && res[outName];
-        const outData = smokeOut && (typeof smokeOut.getData === 'function' ? await smokeOut.getData() : smokeOut.data);
-        if (!outData || outData.length !== CHUNK_SPEC_LEN) {
-          throw new Error('Unexpected smoke output shape');
-        }
-      } finally {
-        try { if (typeof smokeIn.dispose === 'function') smokeIn.dispose(); } catch (_) {}
-        try { if (smokeOut && typeof smokeOut.dispose === 'function') smokeOut.dispose(); } catch (_) {}
-      }
-    }
-
-    function createWasmOptions(threads) {
-      return {
-        executionProviders: ['wasm'],
-        graphOptimizationLevel: 'all',
-        enableCpuMemArena: true,
-        enableMemPattern: true,
-        executionMode: 'parallel',
-        intraOpNumThreads: threads,
-        interOpNumThreads: 1
-      };
-    }
-
-    async function ensureSession(jobId, silent) {
-      activeThreads = computeTargetThreads();
-      if (cachedSession) {
-        if (ort) ort.env.wasm.numThreads = activeThreads;
-        return { session: cachedSession, meta: cachedModelMeta, provider: activeProvider };
-      }
-      if (sessionInitPromise) {
-        return await sessionInitPromise;
-      }
-
-      sessionInitPromise = (async () => {
-        if (!ort) {
-          if (!silent) self.postMessage({ type: 'progress', jobId, phase: 'init', pct: 2, detail: 'Loading ONNX Runtime WebGPU...' });
-          try {
-            ort = await import(ORT_BASE + 'ort.webgpu.min.mjs');
-          } catch (webgpuImportErr) {
-            try {
-              ort = await import(ORT_BASE + 'ort.all.min.mjs');
-            } catch (ortErr) {
-              throw new Error('ORT load failed: ' + (ortErr && ortErr.message ? ortErr.message : String(ortErr)));
-            }
-          }
-          ort.env.wasm.wasmPaths = ORT_BASE;
-          ort.env.wasm.proxy = false;
-          ort.env.wasm.simd = true;
-          ort.env.wasm.numThreads = activeThreads;
-        } else {
-          ort.env.wasm.numThreads = activeThreads;
-        }
-
-        if (cachedSession) return { session: cachedSession, meta: cachedModelMeta, provider: activeProvider };
-
-        const gpuAdapter = await probeWebGPU();
-        const gpuReady = Boolean(gpuAdapter);
-        const plannedLabel = gpuReady ? 'WebGPU' : cpuLabel(activeThreads);
-
-        let lastErr = null;
-        for (let i = 0; i < MODEL_CANDIDATES.length; i++) {
-          const candidate = MODEL_CANDIDATES[i];
-          try {
-            let modelBuf = await fetchModelWithProgress(candidate, silent ? -1 : jobId);
-            if (!silent) {
-              self.postMessage({
-                type: 'progress',
-                jobId,
-                phase: 'init',
-                pct: 5,
-                detail: 'Initializing Neural Engine (' + plannedLabel + ')...'
-              });
-            }
-            let bytes = new Uint8Array(modelBuf);
-            modelBuf = null;
-
-            if (gpuReady) {
-              let gpuSession = null;
-              try {
-                gpuSession = await ort.InferenceSession.create(bytes, {
-                  executionProviders: [{ name: 'webgpu', deviceType: 'gpu', powerPreference: 'high-performance', preferredLayout: 'NHWC' }],
-                  graphOptimizationLevel: 'all',
-                  enableCpuMemArena: true,
-                  enableMemPattern: true,
-                  executionMode: 'sequential'
-                });
-                if (silent) {
-                  await runSmokeCheck(gpuSession);
-                }
-                bytes = null;
-                cachedSession = gpuSession;
-                activeEngine = 'WebGPU';
-                activeProvider = 'WebGPU';
-                cachedModelMeta = candidate;
-                return { session: cachedSession, meta: cachedModelMeta, provider: activeProvider };
-              } catch (gpuErr) {
-                console.warn('[NeuralStemWorker] WebGPU session create failed, falling back to WASM:', gpuErr);
-                try { if (gpuSession && typeof gpuSession.release === 'function') await gpuSession.release(); } catch (_) {}
-              }
-            }
-
-            const wasmSession = await ort.InferenceSession.create(bytes, createWasmOptions(activeThreads));
-            bytes = null;
-            cachedSession = wasmSession;
-            activeEngine = 'WASM';
-            activeProvider = cpuLabel(activeThreads);
-            cachedModelMeta = candidate;
-            return { session: cachedSession, meta: cachedModelMeta, provider: activeProvider };
-          } catch (err) {
-            lastErr = err;
-            console.warn('[NeuralStemWorker] Candidate failed:', candidate.name, err);
-          }
-        }
-        throw lastErr || new Error('Failed to load neural vocal separation model');
-      })();
-
-      try {
-        return await sessionInitPromise;
-      } finally {
-        sessionInitPromise = null;
-      }
-    }
-
-    // Double-buffered zero-allocation Center=True STFT & iSTFT scratch storage
-    const segL = new Float32Array(CHUNK_SAMPLES);
-    const segR = new Float32Array(CHUNK_SAMPLES);
-    const padL = new Float32Array(PAD_LEN);
-    const padR = new Float32Array(PAD_LEN);
-    const fftRe = new Float64Array(N_FFT);
-    const fftIm = new Float64Array(N_FFT);
-    const outPadL = new Float64Array(PAD_LEN);
-    const outPadR = new Float64Array(PAD_LEN);
-    const winNorm = new Float64Array(PAD_LEN);
-    const stftBufs = [new Float32Array(CHUNK_SPEC_LEN), new Float32Array(CHUNK_SPEC_LEN)];
-
-    function getStftBuf(slot, batchSize) {
-      const needed = batchSize * CHUNK_SPEC_LEN;
-      if (stftBufs[slot].length < needed) {
-        stftBufs[slot] = new Float32Array(needed);
-      }
-      return stftBufs[slot];
-    }
-
-    function computeChunkSTFT(mixL, mixR, startOffset, dstBuf, dstOffset) {
-      const len = mixL.length;
-      const avail = Math.min(CHUNK_SAMPLES, Math.max(0, len - startOffset));
-      if (avail > 0) {
-        segL.set(mixL.subarray(startOffset, startOffset + avail), 0);
-        segR.set(mixR.subarray(startOffset, startOffset + avail), 0);
-      }
-      if (avail < CHUNK_SAMPLES) {
-        segL.fill(0, avail);
-        segR.fill(0, avail);
-      }
-
-      padL.fill(0, 0, TRIM);
-      padR.fill(0, 0, TRIM);
-      padL.set(segL, TRIM);
-      padR.set(segR, TRIM);
-      for (let i = 0; i < TRIM; i++) {
-        padL[TRIM - 1 - i] = segL[i + 1];
-        padR[TRIM - 1 - i] = segR[i + 1];
-        padL[TRIM + CHUNK_SAMPLES + i] = segL[CHUNK_SAMPLES - 2 - i];
-        padR[TRIM + CHUNK_SAMPLES + i] = segR[CHUNK_SAMPLES - 2 - i];
-      }
-
-      const p0 = dstOffset;
-      const p1 = dstOffset + DIM_F * DIM_T;
-      const p2 = dstOffset + 2 * DIM_F * DIM_T;
-      const p3 = dstOffset + 3 * DIM_F * DIM_T;
-      for (let t = 0; t < DIM_T; t++) {
-        const off = t * HOP;
-        for (let i = 0; i < N_FFT; i++) {
-          const w = hannN[i];
-          fftRe[i] = padL[off + i] * w;
-          fftIm[i] = padR[off + i] * w;
-        }
-        fft.transform(fftRe, fftIm, false);
-        for (let k = 0; k < 3; k++) {
-          const idx = k * DIM_T + t;
-          dstBuf[p0 + idx] = 0;
-          dstBuf[p1 + idx] = 0;
-          dstBuf[p2 + idx] = 0;
-          dstBuf[p3 + idx] = 0;
-        }
-        for (let k = 3; k < DIM_F; k++) {
-          const mk = N_FFT - k;
-          const zkr = fftRe[k], zki = fftIm[k];
-          const zmr = fftRe[mk], zmi = fftIm[mk];
-          const idx = k * DIM_T + t;
-          dstBuf[p0 + idx] = 0.5 * (zkr + zmr);
-          dstBuf[p1 + idx] = 0.5 * (zki - zmi);
-          dstBuf[p2 + idx] = 0.5 * (zki + zmi);
-          dstBuf[p3 + idx] = 0.5 * (zmr - zkr);
-        }
-      }
-    }
-
-    function computeChunkISTFT(specOut, specOffset, outChunkL, outChunkR) {
-      outPadL.fill(0);
-      outPadR.fill(0);
-      winNorm.fill(0);
-
-      const p0 = specOffset;
-      const p1 = specOffset + DIM_F * DIM_T;
-      const p2 = specOffset + 2 * DIM_F * DIM_T;
-      const p3 = specOffset + 3 * DIM_F * DIM_T;
-      for (let t = 0; t < DIM_T; t++) {
-        fftRe.fill(0, DIM_F, N_FFT - DIM_F + 1);
-        fftIm.fill(0, DIM_F, N_FFT - DIM_F + 1);
-        const l0r = specOut[p0 + t], l0i = specOut[p1 + t];
-        const r0r = specOut[p2 + t], r0i = specOut[p3 + t];
-        fftRe[0] = l0r - r0i;
-        fftIm[0] = l0i + r0r;
-        for (let k = 1; k < DIM_F; k++) {
-          const idx = k * DIM_T + t;
-          const lkr = specOut[p0 + idx], lki = specOut[p1 + idx];
-          const rkr = specOut[p2 + idx], rki = specOut[p3 + idx];
-          fftRe[k] = lkr - rki;
-          fftIm[k] = lki + rkr;
-          const mk = N_FFT - k;
-          fftRe[mk] = lkr + rki;
-          fftIm[mk] = -lki + rkr;
-        }
-        fft.transform(fftRe, fftIm, true);
-        const off = t * HOP;
-        for (let i = 0; i < N_FFT; i++) {
-          const w = hannN[i];
-          outPadL[off + i] += fftRe[i] * w;
-          outPadR[off + i] += fftIm[i] * w;
-          winNorm[off + i] += w * w;
-        }
-      }
-
-      for (let i = 0; i < CHUNK_SAMPLES; i++) {
-        const n = winNorm[TRIM + i];
-        outChunkL[i] = n > 1e-8 ? (outPadL[TRIM + i] / n) : 0.0;
-        outChunkR[i] = n > 1e-8 ? (outPadR[TRIM + i] / n) : 0.0;
-      }
-    }
-
-    async function hasAnyCachedModel() {
-      for (let i = 0; i < MODEL_CANDIDATES.length; i++) {
-        const url = MODEL_CANDIDATES[i].url;
-        if (typeof caches !== 'undefined') {
-          try {
-            const cache = await caches.open(CACHE_NAME);
-            if (await cache.match(url)) return true;
-          } catch (_) {}
-        }
-        if (await getModelFromIdb(url)) return true;
-      }
-      return false;
-    }
-
-    let currentJobId = 0;
-    let playheadOrigSample = 0;
-
-    function pickNextChunkIndices(starts, doneMask, excludeMask, maxCount, target44kPos) {
-      const n = starts.length;
-      if (maxCount <= 0) return [];
-      // Find first uncompleted chunk covering or ahead of target44kPos
-      let anchor = -1;
-      for (let i = 0; i < n; i++) {
-        if (doneMask[i] || (excludeMask && excludeMask[i])) continue;
-        const s = starts[i];
-        if (s <= target44kPos && target44kPos < s + CHUNK_SAMPLES) {
-          anchor = i;
-          break;
-        }
-      }
-      if (anchor < 0) {
-        for (let i = 0; i < n; i++) {
-          if (!doneMask[i] && !(excludeMask && excludeMask[i]) && starts[i] >= target44kPos) {
-            anchor = i;
-            break;
-          }
-        }
-      }
-      if (anchor < 0) {
-        for (let i = 0; i < n; i++) {
-          if (!doneMask[i] && !(excludeMask && excludeMask[i])) {
-            anchor = i;
-            break;
-          }
-        }
-      }
-      if (anchor < 0) return [];
-
-      const picked = [anchor];
-      for (let step = 1; picked.length < maxCount && step < n; step++) {
-        const idx = (anchor + step) % n;
-        if (!doneMask[idx] && !(excludeMask && excludeMask[idx])) {
-          picked.push(idx);
-        }
-      }
-      return picked;
-    }
-
-    self.onmessage = async (e) => {
-      const msg = e.data;
-      if (!msg) return;
-      if (msg.runtimeInfo) {
-        runtimeInfo = Object.assign(runtimeInfo, msg.runtimeInfo);
-      }
-
-      if (msg.type === 'prewarm') {
-        try {
-          if (!ort) {
-            try { ort = await import(ORT_BASE + 'ort.webgpu.min.mjs'); } catch (_) { ort = await import(ORT_BASE + 'ort.all.min.mjs'); }
-            ort.env.wasm.wasmPaths = ORT_BASE;
-            ort.env.wasm.proxy = false;
-            ort.env.wasm.simd = true;
-            ort.env.wasm.numThreads = computeTargetThreads();
-          }
-          if (!cachedSession && (await hasAnyCachedModel())) {
-            await ensureSession(0, true);
-          }
-        } catch (_) {}
-        return;
-      }
-
-      if (msg.type === 'reprioritize') {
-        if (msg.jobId === currentJobId && typeof msg.sample === 'number') {
-          playheadOrigSample = Math.max(0, msg.sample);
-        }
-        return;
-      }
-
-      if (msg.type === 'abort') {
-        if (!msg.jobId || msg.jobId === currentJobId) {
-          currentJobId += 1;
-        }
-        return;
-      }
-
-      if (msg.type !== 'separate') return;
-      const jobId = msg.jobId;
-      currentJobId = jobId;
-      playheadOrigSample = Math.max(0, msg.playheadSample || 0);
-      if (activeInferencePromise) {
-        try { await activeInferencePromise; } catch (_) {}
-        if (jobId !== currentJobId) return;
-      }
-      const tTotalStart = performance.now();
-      let resampleMs = msg.resampleMs || 0;
-      let stftMs = 0;
-      let inferenceMs = 0;
-      let istftMs = 0;
-      let timeToFirstAudioMs = 0;
-
-      try {
-        const { meta } = await ensureSession(jobId, false);
-        if (jobId !== currentJobId) return;
-
-        const origRate = msg.sampleRate;
-        const origLen = msg.origLen || msg.left.length;
-
-        self.postMessage({
-          type: 'progress',
-          jobId,
-          phase: 'separate',
-          pct: 2,
-          detail: 'Preparing 44.1 kHz Stereo Audio (' + activeProvider + ')...'
-        });
-
-        let target44kLen;
-        let mix44L;
-        let mix44R;
-        if (msg.preResampled44k) {
-          mix44L = msg.left;
-          mix44R = msg.right;
-          target44kLen = mix44L.length;
-        } else {
-          const tRes0 = performance.now();
-          target44kLen = origRate === TARGET_SR ? origLen : Math.max(1, Math.round(origLen * (TARGET_SR / origRate)));
-          mix44L = resampleSinc(msg.left, origRate, TARGET_SR, target44kLen);
-          mix44R = resampleSinc(msg.right, origRate, TARGET_SR, target44kLen);
-          resampleMs += performance.now() - tRes0;
-        }
-
-        let peak = 0.0;
-        for (let i = 0; i < target44kLen; i++) {
-          const a = Math.abs(mix44L[i]);
-          const b = Math.abs(mix44R[i]);
-          if (a > peak) peak = a;
-          if (b > peak) peak = b;
-        }
-        const normScale = peak > 0.95 ? (0.95 / peak) : 1.0;
-        if (normScale < 1.0) {
-          for (let i = 0; i < target44kLen; i++) {
-            mix44L[i] *= normScale;
-            mix44R[i] *= normScale;
-          }
-        }
-
-        const paddedLen = Math.max(CHUNK_SAMPLES, target44kLen + 2 * TRIM);
-        const paddedMixL = new Float32Array(paddedLen);
-        const paddedMixR = new Float32Array(paddedLen);
-        paddedMixL.set(mix44L, TRIM);
-        paddedMixR.set(mix44R, TRIM);
-
-        const accL = new Float32Array(paddedLen);
-        const accR = new Float32Array(paddedLen);
-        const div = new Float32Array(paddedLen);
-        const chunkOutL = new Float32Array(CHUNK_SAMPLES);
-        const chunkOutR = new Float32Array(CHUNK_SAMPLES);
-
-        const step = Math.floor(CHUNK_SAMPLES * (1.0 - OVERLAP_RATIO));
-        const starts = [];
-        for (let s = 0; s < paddedLen; s += step) {
-          if (s + CHUNK_SAMPLES >= paddedLen) {
-            starts.push(Math.max(0, paddedLen - CHUNK_SAMPLES));
-            break;
-          }
-          starts.push(s);
-        }
-        if (starts.length === 0) starts.push(0);
-
-        const invNorm = normScale < 1.0 ? (1.0 / normScale) : 1.0;
-        const postScale = meta.compensate * invNorm;
-
-        const completed = new Uint8Array(starts.length);
-        const tempMask = new Uint8Array(starts.length);
-        let doneCount = 0;
-
-        // Keep integrated GPUs & mobile locked on single [1,4,3072,256] shader shape (zero recompile stalls);
-        // auto-benchmark batch=2/4 only on high-VRAM discrete desktop GPUs.
-        const modelBatchCap = activeEngine === 'WebGPU' ? modelBatchLimit(cachedSession) : 1;
-        const devMem = runtimeInfo.deviceMemory || (typeof navigator !== 'undefined' && navigator.deviceMemory) || 8;
-        const desktopGpuEligible =
-          activeEngine === 'WebGPU' &&
-          !runtimeInfo.isMobile &&
-          !gpuLimitsInfo.isIntegratedIntel &&
-          gpuLimitsInfo.maxBufferSize >= 1024 * 1024 * 1024 &&
-          devMem > 4 &&
-          modelBatchCap >= 2;
-        let lockedBatch = 1;
-        let benchStage = desktopGpuEligible ? 'probe_b1' : 'locked';
-        let b1InfMs = 0;
-        let b2PerChunkMs = 0;
-        let peakBatchUsed = 1;
-        let precomputed = null;
-        let slotToggle = 0;
-
-        async function runBatchInference(indices, inBuf) {
-          const bCount = indices.length;
-          const inView = bCount === 1 && inBuf.length === CHUNK_SPEC_LEN
-            ? inBuf
-            : inBuf.subarray(0, bCount * CHUNK_SPEC_LEN);
-          let outTensor = null;
-          let inTensor = new ort.Tensor('float32', inView, [bCount, 4, DIM_F, DIM_T]);
-          try {
-            const runPromise = cachedSession.run({ [cachedSession.inputNames[0]]: inTensor });
-            activeInferencePromise = runPromise;
-            // Double-buffer next batch STFT on CPU while GPU executes current batch
-            const remainingAfter = starts.length - doneCount - bCount;
-            if (benchStage === 'locked' && remainingAfter > 0) {
-              tempMask.set(completed);
-              for (let b = 0; b < bCount; b++) tempMask[indices[b]] = 1;
-              const targetPos = Math.round(playheadOrigSample * (TARGET_SR / origRate)) + TRIM;
-              const nextBatchSize = Math.min(lockedBatch, remainingAfter);
-              const nextIdx = pickNextChunkIndices(starts, completed, tempMask, nextBatchSize, targetPos);
-              if (nextIdx.length > 0) {
-                const nextSlot = slotToggle ^ 1;
-                const tS0 = performance.now();
-                const nextBuf = getStftBuf(nextSlot, nextIdx.length);
-                for (let b = 0; b < nextIdx.length; b++) {
-                  computeChunkSTFT(paddedMixL, paddedMixR, starts[nextIdx[b]], nextBuf, b * CHUNK_SPEC_LEN);
-                }
-                stftMs += performance.now() - tS0;
-                precomputed = { indices: nextIdx, slot: nextSlot };
-              }
-            }
-            const outMap = await runPromise;
-            outTensor = outMap[cachedSession.outputNames[0]];
-          } finally {
-            activeInferencePromise = null;
-            try { if (inTensor && typeof inTensor.dispose === 'function') inTensor.dispose(); } catch (_) {}
-          }
-          return outTensor;
-        }
-
-        while (doneCount < starts.length) {
-          if (jobId !== currentJobId) return;
-
-          let desiredBatch = 1;
-          if (benchStage === 'probe_b1') desiredBatch = 1;
-          else if (benchStage === 'probe_b2') desiredBatch = Math.min(2, starts.length - doneCount);
-          else if (benchStage === 'probe_b4') desiredBatch = Math.min(4, starts.length - doneCount);
-          else desiredBatch = Math.min(lockedBatch, starts.length - doneCount);
-
-          const target44kPos = Math.round(playheadOrigSample * (TARGET_SR / origRate)) + TRIM;
-          const batchIndices = pickNextChunkIndices(starts, completed, null, desiredBatch, target44kPos);
-          if (batchIndices.length === 0) break;
-          const bCount = batchIndices.length;
-          if (bCount > peakBatchUsed) peakBatchUsed = bCount;
-
-          const pctBefore = Math.max(3, Math.round((doneCount / starts.length) * 94) + 2);
-          const liveTag = doneCount > 0 ? ' · Live Ready' : '';
-          const engineText = activeEngine === 'WebGPU'
-            ? ('WebGPU · Batch ' + bCount + liveTag)
-            : (activeProvider + liveTag);
-          self.postMessage({
-            type: 'progress',
-            jobId,
-            phase: 'separate',
-            pct: pctBefore,
-            liveReady: doneCount > 0,
-            engineLabel: engineText,
-            detail: 'Separating Vocals & Beat (' + engineText + '): ' + pctBefore + '%'
-          });
-
-          let activeSlot = slotToggle;
-          let inBuf;
-          if (
-            precomputed &&
-            precomputed.indices.length === bCount &&
-            precomputed.indices.every((v, k) => v === batchIndices[k])
-          ) {
-            activeSlot = precomputed.slot;
-            slotToggle = activeSlot;
-            inBuf = getStftBuf(activeSlot, bCount);
-          } else {
-            const tStft0 = performance.now();
-            inBuf = getStftBuf(activeSlot, bCount);
-            for (let b = 0; b < bCount; b++) {
-              computeChunkSTFT(paddedMixL, paddedMixR, starts[batchIndices[b]], inBuf, b * CHUNK_SPEC_LEN);
-            }
-            stftMs += performance.now() - tStft0;
-          }
-          precomputed = null;
-
-          const tInf0 = performance.now();
-          let outTensor = null;
-          let recoveredFallback = false;
-          try {
-            outTensor = await runBatchInference(batchIndices, inBuf);
-          } catch (runErr) {
-            precomputed = null;
-            if (activeEngine === 'WebGPU' && bCount > 1) {
-              console.warn('[NeuralStemWorker] Batched WebGPU run failed (batch=' + bCount + '), locking batch=1:', runErr);
-              lockedBatch = 1;
-              benchStage = 'locked';
-              continue;
-            }
-            if (activeEngine === 'WebGPU') {
-              console.warn('[NeuralStemWorker] WebGPU inference error / device lost, switching to WASM:', runErr);
-              try { if (typeof cachedSession.release === 'function') await cachedSession.release(); } catch (_) {}
-              const modelBuf = await fetchModelWithProgress(meta, jobId);
-              cachedSession = await ort.InferenceSession.create(new Uint8Array(modelBuf), createWasmOptions(activeThreads));
-              activeEngine = 'WASM';
-              activeProvider = cpuLabel(activeThreads);
-              lockedBatch = 1;
-              benchStage = 'locked';
-              recoveredFallback = true;
-              outTensor = await runBatchInference(batchIndices, inBuf);
-            } else {
-              throw runErr;
-            }
-          }
-          const batchInfMs = performance.now() - tInf0;
-          inferenceMs += batchInfMs;
-
-          if (!recoveredFallback) {
-            if (benchStage === 'probe_b1') {
-              b1InfMs = batchInfMs;
-              const rem = starts.length - (doneCount + bCount);
-              if (desktopGpuEligible && rem >= 2 && gpuLimitsInfo.maxBufferSize >= 256 * 1024 * 1024) {
-                benchStage = 'probe_b2';
-              } else {
-                lockedBatch = 1;
-                benchStage = 'locked';
-              }
-            } else if (benchStage === 'probe_b2') {
-              b2PerChunkMs = batchInfMs / Math.max(1, bCount);
-              if (bCount >= 2 && b2PerChunkMs < b1InfMs * 0.90) {
-                lockedBatch = 2;
-                const rem = starts.length - (doneCount + bCount);
-                if (
-                  !gpuLimitsInfo.isIntegratedIntel &&
-                  gpuLimitsInfo.maxBufferSize >= 1024 * 1024 * 1024 &&
-                  modelBatchCap >= 4 &&
-                  rem >= 4
-                ) {
-                  benchStage = 'probe_b4';
-                } else {
-                  benchStage = 'locked';
-                }
-              } else {
-                lockedBatch = 1;
-                benchStage = 'locked';
-              }
-            } else if (benchStage === 'probe_b4') {
-              const b4PerChunkMs = batchInfMs / Math.max(1, bCount);
-              lockedBatch = (bCount >= 4 && b4PerChunkMs < b2PerChunkMs * 0.90) ? 4 : 2;
-              benchStage = 'locked';
-            }
-          }
-
-          if (jobId !== currentJobId) {
-            try { if (outTensor && typeof outTensor.dispose === 'function') outTensor.dispose(); } catch (_) {}
-            return;
-          }
-
-          const outData = typeof outTensor.getData === 'function' ? await outTensor.getData() : outTensor.data;
-          const tIstft0 = performance.now();
-          const streamedSlices = [];
-          for (let b = 0; b < bCount; b++) {
-            const cIdx = batchIndices[b];
-            const start = starts[cIdx];
-            computeChunkISTFT(outData, b * CHUNK_SPEC_LEN, chunkOutL, chunkOutR);
-            for (let i = 0; i < CHUNK_SAMPLES; i++) {
-              const p = start + i;
-              if (p < paddedLen) {
-                const w = chunkHann[i];
-                accL[p] += chunkOutL[i] * w;
-                accR[p] += chunkOutR[i] * w;
-                div[p] += w;
-              }
-            }
-            completed[cIdx] = 1;
-            doneCount += 1;
-
-            // Map completed chunk window [start..start+CHUNK_SAMPLES) to original sample range
-            const cStart44 = Math.max(0, start - TRIM);
-            const cEnd44 = Math.min(target44kLen, start + CHUNK_SAMPLES - TRIM);
-            const origStart = cStart44 <= 0 ? 0 : Math.floor(cStart44 * (origRate / TARGET_SR));
-            const origEnd = cEnd44 >= target44kLen
-              ? origLen
-              : Math.min(origLen, Math.ceil(cEnd44 * (origRate / TARGET_SR)));
-            const res = resampleSincSlice(accL, accR, div, TRIM, target44kLen, postScale, origStart, origEnd, TARGET_SR, origRate);
-            streamedSlices.push({ origStart, origEnd, vocalL: res.vocalL, vocalR: res.vocalR });
-          }
-          try { if (outTensor && typeof outTensor.dispose === 'function') outTensor.dispose(); } catch (_) {}
-          istftMs += performance.now() - tIstft0;
-
-          if (timeToFirstAudioMs === 0 && streamedSlices.length > 0) {
-            timeToFirstAudioMs = performance.now() - tTotalStart;
-          }
-
-          for (let s = 0; s < streamedSlices.length; s++) {
-            const sl = streamedSlices[s];
-            self.postMessage(
-              {
-                type: 'chunk',
-                jobId,
-                origStart: sl.origStart,
-                origEnd: sl.origEnd,
-                vocalL: sl.vocalL,
-                vocalR: sl.vocalR,
-                doneCount,
-                totalCount: starts.length,
-                engine: activeEngine,
-                provider: activeProvider,
-                batchSize: bCount
-              },
-              [sl.vocalL.buffer, sl.vocalR.buffer]
-            );
-          }
-
-          const pctAfter = Math.min(98, Math.round((doneCount / starts.length) * 95) + 3);
-          const doneText = activeEngine === 'WebGPU'
-            ? ('WebGPU · Batch ' + lockedBatch + ' · Live Ready')
-            : (activeProvider + ' · Live Ready');
-          self.postMessage({
-            type: 'progress',
-            jobId,
-            phase: 'separate',
-            pct: pctAfter,
-            liveReady: true,
-            engineLabel: doneText,
-            detail: 'Separating Vocals & Beat (' + doneText + '): ' + pctAfter + '%'
-          });
-
-          slotToggle ^= 1;
-          // Yield one display frame so browser compositor & UI scrolling stay smooth on shared GPUs
-          if (activeEngine === 'WebGPU' && doneCount < starts.length) {
-            await new Promise((r) => setTimeout(r, 14));
-          }
-        }
-
-        const totalMs = performance.now() - tTotalStart;
-        self.postMessage({
-          type: 'done',
-          jobId,
-          modelName: meta.name,
-          engine: activeEngine,
-          provider: activeProvider,
-          stats: {
-            platform: runtimeInfo.platformLabel || runtimeInfo.os || 'Browser',
-            engine: activeEngine,
-            providerDetail: activeEngine === 'WebGPU'
-              ? ('WebGPU' + (gpuLimitsInfo.hasF16 ? ' (f16)' : '') + ' / ' + activeThreads + 'T')
-              : (activeProvider + ' (COI:' + (Boolean((typeof self !== 'undefined' && self.crossOriginIsolated) || runtimeInfo.crossOriginIsolated)) + ')'),
-            crossOriginIsolated: Boolean((typeof self !== 'undefined' && self.crossOriginIsolated) || runtimeInfo.crossOriginIsolated),
-            threads: activeThreads,
-            batchSize: peakBatchUsed,
-            chunks: starts.length,
-            timeToFirstAudioMs: Math.round(timeToFirstAudioMs),
-            resampleMs: Math.round(resampleMs),
-            stftMs: Math.round(stftMs),
-            inferenceMs: Math.round(inferenceMs),
-            istftMs: Math.round(istftMs),
-            totalMs: Math.round(totalMs)
-          }
-        });
-      } catch (err) {
-        if (jobId !== currentJobId) return;
-        self.postMessage({
-          type: 'error',
-          jobId,
-          message: err && err.message ? err.message : String(err)
-        });
-      }
-    };
   `;
 
   // --- Engine 3A: Preserved Airy Parallel LR4 112 Hz Studio Bass Add-On (Main Path Companion) ---
@@ -3144,11 +1255,9 @@
 
   // Instantiate the exact same DSP cores on main thread for Offline Mastering Export
   const BiquadDF2T = new Function(`${BIQUAD_DF2T_SRC}; return BiquadDF2T;`)();
-  const InputConditionerCore = new Function(`${INPUT_CONDITIONER_CORE_SRC}; return InputConditionerCore;`)();
-  const PhaseLockedStretchCore = new Function(`${PHASE_LOCKED_CORE_SRC}; return PhaseLockedStretchCore;`)();
+  const SimplePlayerCore = new Function(`${SIMPLE_PLAYER_CORE_SRC}; return SimplePlayerCore;`)();
   const AiryBassAddonCore = new Function(`${AIRY_BASS_CORE_SRC}; return AiryBassAddonCore;`)();
   const VelvetSubSynthCore = new Function(`${VELVET_SUB_SYNTH_CORE_SRC}; return VelvetSubSynthCore;`)();
-  const SubMonoMakerCore = new Function(`${SUB_MONO_CORE_SRC}; return SubMonoMakerCore;`)();
   const Dattorro3DLoFiCore = new Function(`${DATTORRO_CORE_SRC}; return Dattorro3DLoFiCore;`)();
   const HighFreqSmoothnessCore = new Function(`${HF_SMOOTHNESS_CORE_SRC}; return HighFreqSmoothnessCore;`)();
   const SoftKneeCompressorCore = new Function(`${SOFT_KNEE_COMP_CORE_SRC}; return SoftKneeCompressorCore;`)();
@@ -3159,179 +1268,39 @@
   // =========================================================================
   // 2. INLINE AUDIOWORKLET BLOB URLS
   // =========================================================================
-  const STEM_WORKER_URL = URL.createObjectURL(new Blob([STEM_WORKER_SRC], { type: 'application/javascript' }));
-
-  const CONDITIONER_WORKLET_URL = URL.createObjectURL(new Blob([`
-    ${INPUT_CONDITIONER_CORE_SRC}
-    class InputConditionerWorklet extends AudioWorkletProcessor {
-      static get parameterDescriptors() {
-        return [{ name: 'declip', defaultValue: 0, minValue: 0, maxValue: 1, automationRate: 'k-rate' }];
-      }
+  const PLAYER_WORKLET_URL = URL.createObjectURL(new Blob([`
+    ${SIMPLE_PLAYER_CORE_SRC}
+    class SimplePlayerWorklet extends AudioWorkletProcessor {
       constructor() {
         super();
-        this.coreMain = new InputConditionerCore(sampleRate);
-        this.coreVocal = new InputConditionerCore(sampleRate);
-        this.splitMode = false;
-        this.reportTick = 0;
-        this.port.onmessage = (e) => {
-          if (e.data && typeof e.data.splitMode === 'boolean') {
-            this.splitMode = e.data.splitMode;
-          }
-        };
-      }
-      process(inputs, outputs, parameters) {
-        const declip = parameters.declip[0];
-        const in0 = inputs[0], out0 = outputs[0];
-        if (out0 && out0.length >= 2) {
-          if (in0 && in0.length > 0) {
-            this.coreMain.processBlock(in0[0], in0[1] || in0[0], out0[0], out0[1], declip);
-          } else {
-            out0[0].fill(0); out0[1].fill(0);
-          }
-        }
-        const in1 = inputs[1], out1 = outputs[1];
-        if (out1 && out1.length >= 2) {
-          if (this.splitMode && in1 && in1.length > 0) {
-            this.coreVocal.processBlock(in1[0], in1[1] || in1[0], out1[0], out1[1], declip);
-          } else {
-            out1[0].fill(0); out1[1].fill(0);
-          }
-        }
-        if (++this.reportTick >= 40) {
-          this.reportTick = 0;
-          if (this.coreMain.clipEvents > 0) {
-            this.port.postMessage({ clipEvents: this.coreMain.clipEvents });
-            this.coreMain.clipEvents = 0;
-          }
-        }
-        return true;
-      }
-    }
-    registerProcessor('input-conditioner', InputConditionerWorklet);
-  `], { type: 'application/javascript' }));
-
-  const STRETCH_WORKLET_URL = URL.createObjectURL(new Blob([`
-    ${PHASE_LOCKED_CORE_SRC}
-    class PhaseLockedStretchWorklet extends AudioWorkletProcessor {
-      static get parameterDescriptors() {
-        return [
-          { name: 'beatGain', defaultValue: 1.0, minValue: 0.0, maxValue: 2.5, automationRate: 'k-rate' },
-          { name: 'vocalGain', defaultValue: 1.0, minValue: 0.0, maxValue: 2.5, automationRate: 'k-rate' }
-        ];
-      }
-      constructor() {
-        super();
-        this.core = new PhaseLockedStretchCore(sampleRate);
-        this.vocalCore = new PhaseLockedStretchCore(sampleRate);
-        this.dryCore = new PhaseLockedStretchCore(sampleRate);
-        this.cores = [this.core, this.vocalCore, this.dryCore];
-        this.splitReverb = false;
+        this.core = new SimplePlayerCore(sampleRate);
         this.reportInterval = Math.max(256, Math.round(sampleRate / 30));
         this.reportCount = 0;
 
         this.port.onmessage = (e) => {
           const d = e.data;
+          if (!d) return;
           if (d.type === 'load') {
-            this.cores.forEach(c => c.loadBuffers(d.left, d.right));
-          } else if (d.type === 'loadStems') {
-            this.core.loadStems(d.beatL, d.beatR, d.vocalL, d.vocalR, Boolean(d.immediate));
-            this.syncRefs();
-          } else if (d.type === 'patchStems') {
-            this.core.patchStems(d.origStart, d.beatL, d.beatR, d.vocalL, d.vocalR);
-            this.syncRefs();
-          } else if (d.type === 'completeStems') {
-            this.core.markAllStemsReady();
-            this.syncRefs();
+            this.core.loadBuffers(d.left, d.right);
           } else if (d.type === 'play') {
-            this.cores.forEach(c => {
-              if (typeof d.pos === 'number') c.seek(d.pos);
-              c.playing = true;
-              c.stopping = false;
-            });
+            if (typeof d.pos === 'number') this.core.seek(d.pos);
+            this.core.playing = true;
+            this.core.stopping = false;
           } else if (d.type === 'pause') {
-            this.cores.forEach(c => { c.stopping = true; });
+            this.core.stopping = true;
           } else if (d.type === 'seek') {
-            this.cores.forEach(c => c.seek(d.pos));
+            this.core.seek(d.pos);
           } else if (d.type === 'params') {
-            if (typeof d.splitReverb === 'boolean') {
-              if (this.splitReverb !== d.splitReverb) {
-                this.splitReverb = d.splitReverb;
-                this.vocalCore.seek(this.core.readPos);
-                this.vocalCore.playing = this.core.playing;
-                this.vocalCore.fadeGain = this.core.fadeGain;
-              }
-            }
-            this.cores.forEach(c => {
-              if (typeof d.speed === 'number') c.speed = d.speed;
-              if (typeof d.pitchOn === 'boolean') c.pitchOn = d.pitchOn;
-              if (typeof d.pitchSemitones === 'number') c.pitchSemitones = d.pitchSemitones;
-              if (typeof d.loop === 'boolean') c.loop = d.loop;
-            });
+            if (typeof d.loop === 'boolean') this.core.loop = d.loop;
           }
         };
       }
 
-      syncRefs() {
-        for (let i = 1; i < this.cores.length; i++) {
-          const c = this.cores[i];
-          c.beatL = this.core.beatL;
-          c.beatR = this.core.beatR;
-          c.vocalL = this.core.vocalL;
-          c.vocalR = this.core.vocalR;
-          c.hasStems = this.core.hasStems;
-          c.hasAllStems = this.core.hasAllStems;
-          c.stemBlockReady = this.core.stemBlockReady;
-        }
-      }
-
-      process(inputs, outputs, parameters) {
-        const out0 = outputs[0];
-        const out1 = outputs[1];
-        const out2 = outputs[2];
-        if (!out0 || out0.length < 2) return true;
-        const bGain = parameters.beatGain[0];
-        const vGain = parameters.vocalGain[0];
-        const useSplit = this.splitReverb && this.core.hasStems;
-
-        if (useSplit) {
-          this.core.targetBeatGain = bGain;
-          this.core.targetVocalGain = 0.0;
-          this.vocalCore.targetBeatGain = 0.0;
-          this.vocalCore.targetVocalGain = vGain;
-          this.vocalCore.stemBlend = this.core.stemBlend;
-        } else {
-          this.core.targetBeatGain = bGain;
-          this.core.targetVocalGain = vGain;
-        }
-
-        const ended = this.core.renderBlock(out0[0], out0[1]);
-
-        if (out1 && out1.length >= 2) {
-          if (useSplit) {
-            this.vocalCore.renderBlock(out1[0], out1[1]);
-          } else {
-            out1[0].fill(0);
-            out1[1].fill(0);
-          }
-        }
-
-        if (out2 && out2.length >= 2) {
-          const sameAsMain = !useSplit && (!this.core.hasStems || (Math.abs(bGain - 1.0) < 0.002 && Math.abs(vGain - 1.0) < 0.002));
-          if (sameAsMain) {
-            out2[0].set(out0[0]);
-            out2[1].set(out0[1]);
-            this.dryCore.readPos = this.core.readPos;
-            this.dryCore.playing = this.core.playing;
-            this.dryCore.fadeGain = this.core.fadeGain;
-          } else {
-            this.dryCore.targetBeatGain = 1.0;
-            this.dryCore.targetVocalGain = 1.0;
-            this.dryCore.stemBlend = this.core.stemBlend;
-            this.dryCore.renderBlock(out2[0], out2[1]);
-          }
-        }
-
-        this.reportCount += out0[0].length;
+      process(inputs, outputs) {
+        const out = outputs[0];
+        if (!out || out.length < 2) return true;
+        const ended = this.core.renderBlock(out[0], out[1]);
+        this.reportCount += out[0].length;
         if (ended) {
           this.port.postMessage({ type: 'ended' });
         } else if (this.reportCount >= this.reportInterval) {
@@ -3341,7 +1310,7 @@
         return true;
       }
     }
-    registerProcessor('phase-locked-stretch', PhaseLockedStretchWorklet);
+    registerProcessor('simple-player', SimplePlayerWorklet);
   `], { type: 'application/javascript' }));
 
   const BASS_WORKLET_URL = URL.createObjectURL(new Blob([`
@@ -3398,15 +1367,16 @@
     registerProcessor('velvet-sub-synth', VelvetSubSynthWorklet);
   `], { type: 'application/javascript' }));
 
-  const SUB_MONO_WORKLET_URL = URL.createObjectURL(new Blob([`
-    ${SUB_MONO_CORE_SRC}
-    class SubMonoMakerWorklet extends AudioWorkletProcessor {
+  const REVERB_WORKLET_URL = URL.createObjectURL(new Blob([`
+    ${DATTORRO_CORE_SRC}
+    class Dattorro3DLoFiWorklet extends AudioWorkletProcessor {
       static get parameterDescriptors() {
         return [{ name: 'mix', defaultValue: 0, minValue: 0, maxValue: 1, automationRate: 'k-rate' }];
       }
       constructor() {
         super();
-        this.core = new SubMonoMakerCore(sampleRate);
+        this.core = new Dattorro3DLoFiCore(sampleRate);
+        this.core.setProfile('lofi');
       }
       process(inputs, outputs, parameters) {
         const inp = inputs[0];
@@ -3416,75 +1386,8 @@
           out[0].fill(0); out[1].fill(0);
           return true;
         }
-        this.core.processBlock(inp[0], inp[1] || inp[0], out[0], out[1], parameters.mix[0]);
-        return true;
-      }
-    }
-    registerProcessor('sub-mono-maker', SubMonoMakerWorklet);
-  `], { type: 'application/javascript' }));
-
-  const REVERB_WORKLET_URL = URL.createObjectURL(new Blob([`
-    ${DATTORRO_CORE_SRC}
-    class Dattorro3DLoFiWorklet extends AudioWorkletProcessor {
-      static get parameterDescriptors() {
-        return [
-          { name: 'mix', defaultValue: 0, minValue: 0, maxValue: 1, automationRate: 'k-rate' },
-          { name: 'vocalMix', defaultValue: 0, minValue: 0, maxValue: 1, automationRate: 'k-rate' },
-          { name: 'beatMix', defaultValue: 0, minValue: 0, maxValue: 1, automationRate: 'k-rate' },
-          { name: 'ducking', defaultValue: 0.35, minValue: 0, maxValue: 1, automationRate: 'k-rate' },
-          { name: 'preDelayMs', defaultValue: 26, minValue: 0, maxValue: 80, automationRate: 'k-rate' }
-        ];
-      }
-      constructor() {
-        super();
-        this.core = new Dattorro3DLoFiCore(sampleRate);
-        this.vocalTank = new Dattorro3DLoFiCore(sampleRate);
-        this.splitMode = false;
-        this.tmpBL = new Float32Array(256);
-        this.tmpBR = new Float32Array(256);
-        this.tmpVL = new Float32Array(256);
-        this.tmpVR = new Float32Array(256);
-        this.port.onmessage = (e) => {
-          const d = e.data;
-          if (!d) return;
-          if (typeof d.profile === 'string') {
-            this.core.setProfile(d.profile);
-            this.vocalTank.setProfile(d.profile);
-          }
-          if (typeof d.splitMode === 'boolean') {
-            this.splitMode = d.splitMode;
-          }
-        };
-      }
-      process(inputs, outputs, parameters) {
-        const in0 = inputs[0];
-        const in1 = inputs[1];
-        const out = outputs[0];
-        if (!out || out.length < 2) return true;
-        if (!in0 || in0.length === 0) {
-          out[0].fill(0); out[1].fill(0);
-          return true;
-        }
-        const duck = parameters.ducking[0];
-        const preMs = parameters.preDelayMs[0];
-        const in0L = in0[0], in0R = in0[1] || in0[0];
-        const hasVocalBus = this.splitMode && in1 && in1.length >= 2;
-        if (!hasVocalBus) {
-          this.core.processBlock(in0L, in0R, out[0], out[1], parameters.mix[0], duck, preMs, null, null);
-          return true;
-        }
-        const len = out[0].length;
-        const bL = len <= this.tmpBL.length ? this.tmpBL.subarray(0, len) : (this.tmpBL = new Float32Array(len));
-        const bR = len <= this.tmpBR.length ? this.tmpBR.subarray(0, len) : (this.tmpBR = new Float32Array(len));
-        const vL = len <= this.tmpVL.length ? this.tmpVL.subarray(0, len) : (this.tmpVL = new Float32Array(len));
-        const vR = len <= this.tmpVR.length ? this.tmpVR.subarray(0, len) : (this.tmpVR = new Float32Array(len));
-        const keyL = in1[0], keyR = in1[1] || in1[0];
-        this.core.processBlock(in0L, in0R, bL, bR, parameters.beatMix[0], duck, preMs, keyL, keyR);
-        this.vocalTank.processBlock(keyL, keyR, vL, vR, parameters.vocalMix[0], duck, preMs, keyL, keyR);
-        for (let i = 0; i < len; i++) {
-          out[0][i] = bL[i] + vL[i];
-          out[1][i] = bR[i] + vR[i];
-        }
+        const inL = inp[0], inR = inp[1] || inp[0];
+        this.core.processBlock(inL, inR, out[0], out[1], parameters.mix[0], 0.35, 26, null, null);
         return true;
       }
     }
@@ -3526,30 +1429,19 @@
     ${BS1770_CORE_SRC}
     class LookaheadLimiterWorklet extends AudioWorkletProcessor {
       static get parameterDescriptors() {
-        return [
-          { name: 'volume', defaultValue: 1.0, minValue: 0.0, maxValue: 2.5, automationRate: 'k-rate' },
-          { name: 'abCompare', defaultValue: 0, minValue: 0, maxValue: 1, automationRate: 'k-rate' }
-        ];
+        return [{ name: 'volume', defaultValue: 1.0, minValue: 0.0, maxValue: 2.5, automationRate: 'k-rate' }];
       }
       constructor() {
         super();
         this.core = new LookaheadLimiterCore(sampleRate);
         this.procLufs = new BS1770LoudnessCore(sampleRate);
-        this.dryLufs = new BS1770LoudnessCore(sampleRate);
         this.procTmpL = new Float32Array(256);
         this.procTmpR = new Float32Array(256);
-        this.abMix = 0.0;
-        this.abStep = 1.0 / Math.max(1, Math.round(0.015 * sampleRate)); // 15ms click-free crossfade
-        this.matchProcGain = 1.0;
-        this.matchDryGain = 1.0;
-        this.dryPeakEnv = 0.1;
-        this.dryPeakRel = 1.0 - Math.exp(-1.0 / (0.350 * sampleRate));
         this.meterInterval = Math.max(256, Math.round(sampleRate / 24));
         this.meterCount = 0;
       }
       process(inputs, outputs, parameters) {
         const inp = inputs[0];
-        const dryInp = inputs[1];
         const out = outputs[0];
         if (!out || out.length < 2) return true;
         if (!inp || inp.length === 0) {
@@ -3562,53 +1454,10 @@
         const inL = inp[0], inR = inp[1] || inp[0];
         this.core.processBlock(inL, inR, pL, pR, parameters.volume[0], 0.95);
 
-        const abTarget = parameters.abCompare[0] > 0.5 ? 1.0 : 0.0;
-        const hasDry = dryInp && dryInp.length > 0;
-        const dL = hasDry ? dryInp[0] : pL;
-        const dR = hasDry ? (dryInp[1] || dryInp[0]) : pR;
-
         for (let i = 0; i < len; i++) {
-          const outPL = pL[i] * 0.95;
-          const outPR = pR[i] * 0.95;
-          const rawDL = dL[i];
-          const rawDR = dR[i];
-          this.procLufs.pushSample(outPL, outPR);
-          if (hasDry) {
-            this.dryLufs.pushSample(rawDL, rawDR);
-            const dPk = Math.max(Math.abs(rawDL), Math.abs(rawDR));
-            if (dPk > this.dryPeakEnv) this.dryPeakEnv = dPk;
-            else this.dryPeakEnv += this.dryPeakRel * (dPk - this.dryPeakEnv);
-          }
-
-          if (this.abMix < abTarget) this.abMix = Math.min(abTarget, this.abMix + this.abStep);
-          else if (this.abMix > abTarget) this.abMix = Math.max(abTarget, this.abMix - this.abStep);
-
-          if (this.abMix <= 0.0001 || !hasDry) {
-            out[0][i] = pL[i];
-            out[1][i] = pR[i];
-          } else {
-            const pr = this.procLufs.fastRms;
-            const dr = this.dryLufs.fastRms;
-            let tDry = 1.0;
-            let tProc = 1.0;
-            if (pr > 1e-4 && dr > 1e-4) {
-              const ratio = pr / dr;
-              if (ratio > 1.0) {
-                tProc = 1.0 / ratio;
-              } else {
-                tDry = ratio;
-              }
-            }
-            this.matchProcGain += 0.002 * (tProc - this.matchProcGain);
-            this.matchDryGain += 0.002 * (tDry - this.matchDryGain);
-            // Output pre-final-0.95 equivalent so masterFinalGain (0.95) gives exact matched LUFS
-            const mProc = pL[i] * this.matchProcGain;
-            const mProcR = pR[i] * this.matchProcGain;
-            const mDryL = (rawDL / 0.95) * this.matchDryGain;
-            const mDryR = (rawDR / 0.95) * this.matchDryGain;
-            out[0][i] = mProc + (mDryL - mProc) * this.abMix;
-            out[1][i] = mProcR + (mDryR - mProcR) * this.abMix;
-          }
+          out[0][i] = pL[i];
+          out[1][i] = pR[i];
+          this.procLufs.pushSample(pL[i] * 0.95, pR[i] * 0.95);
         }
 
         this.meterCount += len;
@@ -3634,67 +1483,17 @@
   // =========================================================================
   // 3. APPLICATION STATE & DOM REFERENCES
   // =========================================================================
-  const REVERB_PROFILE_DEFAULTS = { plate: 18, hall: 35, room: 8, lofi: 26 };
+  const PLAY_STORE_URL = 'https://play.google.com/store/apps/details?id=com.infinite_audio_labs';
 
-  const STUDIO_PRESETS = {
-    default: {
-      name: 'Default',
-      speed: 1.00, reverb: 0, reverbMode: 'combined', reverbVocal: 0, reverbBeat: 0,
-      reverbProfile: 'lofi', reverbPreDelay: 26, reverbDucking: 35,
-      pitchOn: false, pitchSemitones: 0.0, bass: 0, autoLoudness: false, subMonoOn: false,
-      declipOn: false, beatIntensity: 100, vocalIntensity: 100, hfSmooth: 0, volume: 100
-    },
-    midnight: {
-      name: 'Midnight Slowed + Reverb',
-      speed: 0.82, reverb: 62, reverbMode: 'split', reverbVocal: 62, reverbBeat: 14,
-      reverbProfile: 'hall', reverbPreDelay: 35, reverbDucking: 45,
-      pitchOn: false, pitchSemitones: 0.0, bass: 35, autoLoudness: false, subMonoOn: true,
-      declipOn: false, beatIntensity: 100, vocalIntensity: 100, hfSmooth: 35, volume: 100
-    },
-    vocal: {
-      name: 'Crystal Vocal Boost',
-      speed: 1.00, reverb: 26, reverbMode: 'split', reverbVocal: 26, reverbBeat: 0,
-      reverbProfile: 'plate', reverbPreDelay: 20, reverbDucking: 55,
-      pitchOn: false, pitchSemitones: 0.0, bass: 0, autoLoudness: false, subMonoOn: false,
-      declipOn: false, beatIntensity: 92, vocalIntensity: 135, hfSmooth: 30, volume: 100
-    },
-    carsub: {
-      name: 'Velvet Car Sub',
-      speed: 1.00, reverb: 0, reverbMode: 'combined', reverbVocal: 0, reverbBeat: 0,
-      reverbProfile: 'lofi', reverbPreDelay: 26, reverbDucking: 35,
-      pitchOn: false, pitchSemitones: 0.0, bass: 65, autoLoudness: true, subMonoOn: true,
-      declipOn: false, beatIntensity: 112, vocalIntensity: 100, hfSmooth: 22, volume: 100
-    },
-    restore: {
-      name: 'Fix Harsh / Distorted',
-      speed: 1.00, reverb: 10, reverbMode: 'combined', reverbVocal: 10, reverbBeat: 10,
-      reverbProfile: 'plate', reverbPreDelay: 18, reverbDucking: 50,
-      pitchOn: false, pitchSemitones: 0.0, bass: 0, autoLoudness: false, subMonoOn: true,
-      declipOn: true, beatIntensity: 100, vocalIntensity: 100, hfSmooth: 65, volume: 100
-    },
-    acapella: {
-      name: 'Pure Acapella',
-      speed: 1.00, reverb: 18, reverbMode: 'split', reverbVocal: 18, reverbBeat: 0,
-      reverbProfile: 'plate', reverbPreDelay: 18, reverbDucking: 35,
-      pitchOn: false, pitchSemitones: 0.0, bass: 0, autoLoudness: false, subMonoOn: false,
-      declipOn: false, beatIntensity: 0, vocalIntensity: 100, hfSmooth: 0, volume: 100
-    },
-    instrumental: {
-      name: 'Pure Instrumental',
-      speed: 1.00, reverb: 0, reverbMode: 'combined', reverbVocal: 0, reverbBeat: 0,
-      reverbProfile: 'lofi', reverbPreDelay: 26, reverbDucking: 35,
-      pitchOn: false, pitchSemitones: 0.0, bass: 15, autoLoudness: false, subMonoOn: true,
-      declipOn: false, beatIntensity: 100, vocalIntensity: 0, hfSmooth: 0, volume: 100
-    }
+  const DEFAULT_CONTROLS = {
+    reverb: 0,
+    bass: 0,
+    hfSmooth: 0,
+    volume: 100
   };
 
   const state = {
-    ...STUDIO_PRESETS.default,
-    activePreset: 'default',
-    abCompare: false,
-    exportFormat: 'wav16',
-    exportStem: 'master',
-    exportLufs: 'off',
+    ...DEFAULT_CONTROLS,
     loop: true,
     hasTrack: false,
     isPlaying: false,
@@ -3702,17 +1501,11 @@
     durationSec: 0,
     currentSample: 0,
     sampleRate: 48000,
-    useFallback: false,
+    useFallback: false
   };
 
   function applyDefaultControls() {
-    Object.assign(state, STUDIO_PRESETS.default);
-    state.activePreset = 'default';
-    state.abCompare = false;
-  }
-
-  function clearActivePreset() {
-    state.activePreset = null;
+    Object.assign(state, DEFAULT_CONTROLS);
   }
 
   const el = {
@@ -3735,9 +1528,6 @@
     btnChangeTrack: document.getElementById('btn-change-track'),
     trackTitle: document.getElementById('track-title'),
     trackMeta: document.getElementById('track-meta'),
-    clipBadge: document.getElementById('clip-badge'),
-    toggleDeclip: document.getElementById('toggle-declip'),
-    valDeclip: document.getElementById('val-declip'),
 
     specCanvas: document.getElementById('spectrum-canvas'),
     waveCanvas: document.getElementById('waveform-canvas'),
@@ -3753,7 +1543,7 @@
     timeCurrent: document.getElementById('time-current'),
     timeTotal: document.getElementById('time-total'),
     btnLoop: document.getElementById('btn-loop'),
-    btnAbCompare: document.getElementById('btn-ab-compare'),
+    btnPresetDefault: document.getElementById('btn-preset-default'),
 
     meterLufs: document.getElementById('meter-lufs'),
     meterDb: document.getElementById('meter-db'),
@@ -3762,52 +1552,28 @@
     meterR: document.getElementById('meter-r'),
     meterGrBar: document.getElementById('meter-gr-bar'),
 
-    sliderSpeed: document.getElementById('slider-speed'),
-    valSpeed: document.getElementById('val-speed'),
     sliderReverb: document.getElementById('slider-reverb'),
     valReverb: document.getElementById('val-reverb'),
-    reverbCombinedWrap: document.getElementById('reverb-combined-wrap'),
-    reverbSplitWrap: document.getElementById('reverb-split-wrap'),
-    reverbSplitNotice: document.getElementById('reverb-split-notice'),
-    sliderReverbVocal: document.getElementById('slider-reverb-vocal'),
-    valReverbVocal: document.getElementById('val-reverb-vocal'),
-    sliderReverbBeat: document.getElementById('slider-reverb-beat'),
-    valReverbBeat: document.getElementById('val-reverb-beat'),
-    sliderPredelay: document.getElementById('slider-predelay'),
-    valPredelay: document.getElementById('val-predelay'),
-    sliderDucking: document.getElementById('slider-ducking'),
-    valDucking: document.getElementById('val-ducking'),
-    togglePitch: document.getElementById('toggle-pitch'),
-    pitchWrap: document.getElementById('pitch-wrap'),
-    sliderPitch: document.getElementById('slider-pitch'),
-    valPitch: document.getElementById('val-pitch'),
-    btnPitchZero: document.getElementById('btn-pitch-zero'),
     sliderBass: document.getElementById('slider-bass'),
     valBass: document.getElementById('val-bass'),
-    toggleLoudness: document.getElementById('toggle-loudness'),
-    valLoudness: document.getElementById('val-loudness'),
-    toggleSubMono: document.getElementById('toggle-sub-mono'),
-    valSubMono: document.getElementById('val-sub-mono'),
-    sliderBeat: document.getElementById('slider-beat'),
-    valBeat: document.getElementById('val-beat'),
-    btnBeatReset: document.getElementById('btn-beat-reset'),
-    sliderVocal: document.getElementById('slider-vocal'),
-    valVocal: document.getElementById('val-vocal'),
-    btnVocalReset: document.getElementById('btn-vocal-reset'),
     sliderSmooth: document.getElementById('slider-smooth'),
     valSmooth: document.getElementById('val-smooth'),
     sliderVolume: document.getElementById('slider-volume'),
     valVolume: document.getElementById('val-volume'),
+
+    proModal: document.getElementById('pro-modal'),
+    proModalClose: document.getElementById('pro-modal-close'),
+    proModalDismiss: document.getElementById('pro-modal-dismiss'),
+    proFeatureName: document.getElementById('pro-feature-name'),
+    proModalCta: document.getElementById('pro-modal-cta')
   };
 
   // Audio Graph Nodes
   let audioCtx = null;
   let decodedBuffer = null;
-  let stretchNode = null;
-  let conditionerNode = null;
-  let bassNode = null; // Preserved AiryBassAddonNode on Main Path
+  let playerNode = null;
+  let bassNode = null;
   let velvetSubNode = null;
-  let subMonoNode = null;
   let mainHpf24 = null;
   let mainMudEq260 = null;
   let mainAlignDelay = null;
@@ -3820,39 +1586,14 @@
   let hfSmoothNode = null;
   let masterVolGain = null;
   let busGuardNode = null;
-  let dryAlignDelay = null;
   let masterCompNode = null;
   let limiterNode = null;
   let masterFinalGain = null;
   let analyserFFT = null;
-
-  // Neural Stem Separation State (UVR MDX-Net Web Worker)
-  let stemWorker = null;
   let isExporting = false;
-  const stemState = {
-    jobId: 0,
-    separating: false,
-    liveReady: false,
-    ready: false,
-    beatL: null,
-    beatR: null,
-    vocalL: null,
-    vocalR: null,
-    beatBuffer: null,
-    vocalBuffer: null,
-    modelName: '',
-    provider: '',
-    engine: '',
-    baseMeta: ''
-  };
-  let stemWaiters = [];
 
   // Fallback Nodes (if AudioWorklet is restricted)
   let fbSource = null;
-  let fbBeatSource = null;
-  let fbVocalSource = null;
-  let fbBeatGain = null;
-  let fbVocalGain = null;
   let fbStartCtxTime = 0;
   let fbStartOffset = 0;
   let fbSourceBus = null;
@@ -3874,7 +1615,7 @@
   let isScrubbing = false;
 
   // =========================================================================
-  // 4. UTILITIES & FLETCHER-MUNSON AUTO-LOUDNESS COMPENSATION
+  // 4. UTILITIES & PRO PLAY STORE MODAL
   // =========================================================================
   function showToast(msg, isError = false) {
     const div = document.createElement('div');
@@ -3888,6 +1629,27 @@
     }, 3000);
   }
 
+  function openProModal(featureName) {
+    if (!el.proModal) return;
+    if (el.exportOptionsPanel && !el.exportOptionsPanel.hidden) {
+      el.exportOptionsPanel.hidden = true;
+      if (el.btnExportOptions) el.btnExportOptions.setAttribute('aria-expanded', 'false');
+    }
+    if (el.proFeatureName) {
+      el.proFeatureName.textContent = featureName || 'This feature';
+    }
+    if (el.proModalCta) {
+      el.proModalCta.href = PLAY_STORE_URL;
+    }
+    el.proModal.hidden = false;
+    if (el.proModalCta) el.proModalCta.focus();
+  }
+
+  function closeProModal() {
+    if (!el.proModal || el.proModal.hidden) return;
+    el.proModal.hidden = true;
+  }
+
   function formatTime(sec) {
     if (!isFinite(sec) || sec < 0) return '0:00';
     const m = Math.floor(sec / 60);
@@ -3899,36 +1661,6 @@
     if (pct <= 0) return 0.0;
     if (pct <= 100) return Math.pow(pct / 100, 1.45);
     return Math.pow(10, (((pct - 100) / 50) * 6.0) / 20);
-  }
-
-  // Stem gain mapping: 0% -> exact 0.0 mute, 100% -> exact 1.0 unity (0 dB), 200% -> +6.0 dB boost
-  function stemPctToGain(pct) {
-    const p = Math.max(0, Math.min(200, Number(pct) || 0));
-    if (p <= 0) return 0.0;
-    if (p <= 100) return p / 100.0;
-    return Math.pow(10, (((p - 100) / 100) * 6.0) / 20);
-  }
-
-  // Fletcher-Munson equal-loudness inspired adaptive bass scaling:
-  // Adds subtle perceived sub-bass richness at lower listening volumes (<100%)
-  // and gently restrains excess sub-bass at high playback levels (>100%).
-  function computeEffectiveBassAmount(rawBassPct = state.bass, volPct = state.volume, autoOn = state.autoLoudness) {
-    const base = Math.max(0, Math.min(100, rawBassPct)) / 100.0;
-    if (!autoOn) return base;
-    if (volPct <= 1) return 0.0;
-
-    let eff = base;
-    if (volPct < 100) {
-      // Smooth psychoacoustic boost curve: up to +28% equivalent richness at low listening levels
-      const lowFactor = Math.max(0.0, Math.min(1.0, (100 - Math.max(15, volPct)) / 85.0));
-      const contourAdd = 0.28 * Math.pow(lowFactor, 1.15);
-      eff = Math.min(1.0, base + contourAdd * (1.0 - 0.35 * base));
-    } else if (volPct > 100) {
-      // Gently taper excessive sub energy at high listening volumes
-      const highFactor = Math.min(1.0, (volPct - 100) / 50.0);
-      eff = base * (1.0 - 0.24 * highFactor);
-    }
-    return Math.max(0.0, Math.min(1.0, eff));
   }
 
   function createFallbackLoFiIR(ctx) {
@@ -3951,7 +1683,7 @@
   }
 
   // =========================================================================
-  // 5. INITIALIZE AUDIO GRAPH (6-STAGE AUDIOWORKLET + PARALLEL NATIVE WEB AUDIO)
+  // 5. INITIALIZE AUDIO GRAPH (AUDIOWORKLET + PARALLEL NATIVE WEB AUDIO)
   // =========================================================================
   async function ensureAudioGraph(resumeIfNeeded = false) {
     if (!audioCtx) {
@@ -3975,23 +1707,20 @@
     try {
       if (!audioCtx.audioWorklet) throw new Error('AudioWorklet unavailable');
       await Promise.all([
-        audioCtx.audioWorklet.addModule(CONDITIONER_WORKLET_URL),
-        audioCtx.audioWorklet.addModule(STRETCH_WORKLET_URL),
+        audioCtx.audioWorklet.addModule(PLAYER_WORKLET_URL),
         audioCtx.audioWorklet.addModule(BASS_WORKLET_URL),
         audioCtx.audioWorklet.addModule(VELVET_SUB_WORKLET_URL),
-        audioCtx.audioWorklet.addModule(SUB_MONO_WORKLET_URL),
         audioCtx.audioWorklet.addModule(REVERB_WORKLET_URL),
         audioCtx.audioWorklet.addModule(HF_SMOOTH_WORKLET_URL),
         audioCtx.audioWorklet.addModule(LIMITER_WORKLET_URL),
       ]);
 
-      // Stage 1: Phase-Locked Stretch & Pitch (Out 0: Main/Beat, Out 1: Vocal Split, Out 2: Dry Reference)
-      stretchNode = new AudioWorkletNode(audioCtx, 'phase-locked-stretch', {
+      playerNode = new AudioWorkletNode(audioCtx, 'simple-player', {
         numberOfInputs: 0,
-        numberOfOutputs: 3,
-        outputChannelCount: [2, 2, 2]
+        numberOfOutputs: 1,
+        outputChannelCount: [2]
       });
-      stretchNode.port.onmessage = (e) => {
+      playerNode.port.onmessage = (e) => {
         const d = e.data;
         if (d.type === 'pos' && !isScrubbing) {
           state.currentSample = d.pos;
@@ -4004,19 +1733,7 @@
         }
       };
 
-      // Stage 0: Input Conditioning, -6 dB Internal Headroom & Real-Time Cubic Hermite De-Clipper
-      conditionerNode = new AudioWorkletNode(audioCtx, 'input-conditioner', {
-        numberOfInputs: 2,
-        numberOfOutputs: 2,
-        outputChannelCount: [2, 2]
-      });
-      conditionerNode.port.onmessage = (e) => {
-        if (e.data && e.data.clipEvents > 0 && el.clipBadge) {
-          el.clipBadge.hidden = false;
-        }
-      };
-
-      // Stage 2: Upgraded Parallel Velvet Sub-Bass System (Main Path + Sub-Processing Path)
+      // Stage 1: Parallel Velvet Sub-Bass System (Main Path + Sub-Processing Path)
       mainHpf24 = audioCtx.createBiquadFilter();
       mainHpf24.type = 'highpass';
       mainHpf24.frequency.value = 24.0;
@@ -4066,28 +1783,21 @@
       bassSumBus = audioCtx.createGain();
       bassSumBus.gain.value = 1.0;
 
-      // Stage 2B: Brainworx-style Side-Only LR4 110 Hz Sub-Bass Mono Maker
-      subMonoNode = new AudioWorkletNode(audioCtx, 'sub-mono-maker', {
+      // Stage 2: 3D Dattorro Spatial Reverb (Combined Warm Lo-Fi)
+      reverbNode = new AudioWorkletNode(audioCtx, 'dattorro-3d-lofi-reverb', {
         numberOfInputs: 1,
         numberOfOutputs: 1,
         outputChannelCount: [2]
       });
 
-      // Stage 3: Flagship Hybrid Spatial Reverb (Combined + Split Beat/Vocal, 4 Profiles, Ducking, Pre-Delay)
-      reverbNode = new AudioWorkletNode(audioCtx, 'dattorro-3d-lofi-reverb', {
-        numberOfInputs: 2,
-        numberOfOutputs: 1,
-        outputChannelCount: [2]
-      });
-
-      // Stage 4: Adaptive High-Frequency Smoothness (post-reverb)
+      // Stage 3: Adaptive High-Frequency Smoothness (post-reverb)
       hfSmoothNode = new AudioWorkletNode(audioCtx, 'hf-smoothness-processor', {
         numberOfInputs: 1,
         numberOfOutputs: 1,
         outputChannelCount: [2]
       });
 
-      // Stage 5: Headroom Restore (*2.0) + Track Volume -> Soft Bus Saturation Guard -> 20:1 Comp -> 2x Limiter + A/B
+      // Stage 4: Headroom Restore (*2.0) + Track Volume -> Soft Guard -> 20:1 Comp -> 2x Limiter
       masterVolGain = audioCtx.createGain();
       masterVolGain.gain.value = 2.0;
 
@@ -4095,12 +1805,9 @@
       const curveLen = 8193;
       const guardCurve = new Float32Array(curveLen);
       for (let i = 0; i < curveLen; i++) {
-        const x = ((i / (curveLen - 1)) * 2.0 - 1.0) * 4.0; // maps [-4, +4] -> scaled cleanly on WaveShaper
+        const x = ((i / (curveLen - 1)) * 2.0 - 1.0) * 4.0;
         guardCurve[i] = softBusGuardSample(x);
       }
-      // Note: WaveShaper maps [-1, +1] input domain; wrap with 0.25 pre-scale / keep direct domain [-1..1] by mapping [-4..+4]:
-      // Simpler exact [-1..1] WaveShaper: instead apply exact identity for [-1..1] using pre/post 0.25x & Wait - WaveShaper clamps outside [-1,1]!
-      // To get > 1.0 soft saturation on native WaveShaper without scaling loss: preGain(0.25) -> WaveShaper(guardCurve[-4..+4])!
       const busGuardPre = audioCtx.createGain();
       busGuardPre.gain.value = 0.25;
       busGuardNode.curve = guardCurve;
@@ -4113,11 +1820,8 @@
       masterCompNode.attack.value = 0.001;
       masterCompNode.release.value = 0.05;
 
-      dryAlignDelay = audioCtx.createDelay(0.05);
-      dryAlignDelay.delayTime.value = (48 / audioCtx.sampleRate) + 0.006;
-
       limiterNode = new AudioWorkletNode(audioCtx, 'lookahead-limiter', {
-        numberOfInputs: 2,
+        numberOfInputs: 1,
         numberOfOutputs: 1,
         outputChannelCount: [2]
       });
@@ -4126,35 +1830,26 @@
       masterFinalGain = audioCtx.createGain();
       masterFinalGain.gain.value = 0.95;
 
-      // Wire Full Flagship Dual-Bus DSP Pipeline
-      stretchNode.connect(conditionerNode, 0, 0);
-      stretchNode.connect(conditionerNode, 1, 1);
-      stretchNode.connect(dryAlignDelay, 2, 0);
-      dryAlignDelay.connect(limiterNode, 0, 1);
-
-      conditionerNode.connect(mainHpf24, 0, 0);
+      playerNode.connect(mainHpf24);
       mainHpf24.connect(mainMudEq260);
       mainMudEq260.connect(bassNode);
       bassNode.connect(mainAlignDelay);
       mainAlignDelay.connect(bassSumBus);
 
-      conditionerNode.connect(subLpf1, 0, 0);
+      playerNode.connect(subLpf1);
       subLpf1.connect(subLpf2);
       subLpf2.connect(velvetSubNode);
       velvetSubNode.connect(subPunchComp);
       subPunchComp.connect(subWetGain);
       subWetGain.connect(bassSumBus);
 
-      bassSumBus.connect(subMonoNode);
-      subMonoNode.connect(reverbNode, 0, 0);
-      conditionerNode.connect(reverbNode, 1, 1);
-
+      bassSumBus.connect(reverbNode);
       reverbNode.connect(hfSmoothNode);
       hfSmoothNode.connect(masterVolGain);
       masterVolGain.connect(busGuardPre);
       busGuardPre.connect(busGuardNode);
       busGuardNode.connect(masterCompNode);
-      masterCompNode.connect(limiterNode, 0, 0);
+      masterCompNode.connect(limiterNode);
       limiterNode.connect(masterFinalGain);
       masterFinalGain.connect(analyserFFT);
       analyserFFT.connect(audioCtx.destination);
@@ -4165,22 +1860,14 @@
       state.useFallback = true;
 
       fbSourceBus = audioCtx.createGain();
-      fbBeatGain = audioCtx.createGain();
-      fbBeatGain.gain.value = 1.0;
-      fbVocalGain = audioCtx.createGain();
-      fbVocalGain.gain.value = 1.0;
-      fbBeatGain.connect(fbSourceBus);
-      fbVocalGain.connect(fbSourceBus);
       const fbSumBus = audioCtx.createGain();
 
-      // Main Path (24 Hz HPF + 260 Hz Mud EQ + 6ms delay alignment)
       fbMainHpf24 = audioCtx.createBiquadFilter();
       fbMainHpf24.type = 'highpass'; fbMainHpf24.frequency.value = 24; fbMainHpf24.Q.value = 0.707;
       fbMainMudEq260 = audioCtx.createBiquadFilter();
       fbMainMudEq260.type = 'peaking'; fbMainMudEq260.frequency.value = 260; fbMainMudEq260.Q.value = 1.4; fbMainMudEq260.gain.value = 0;
       const fbAlign = audioCtx.createDelay(0.05); fbAlign.delayTime.value = 0.006;
 
-      // Sub Path (2x 95 Hz LPF Q=0.707 + Punch Compressor + Wet Gain)
       const lp1 = audioCtx.createBiquadFilter(); lp1.type = 'lowpass'; lp1.frequency.value = 95; lp1.Q.value = 0.707;
       const lp2 = audioCtx.createBiquadFilter(); lp2.type = 'lowpass'; lp2.frequency.value = 95; lp2.Q.value = 0.707;
       const fbSubComp = audioCtx.createDynamicsCompressor();
@@ -4289,23 +1976,8 @@
         hasTrack: state.hasTrack,
         trackName: state.trackName,
         currentSample: Math.max(0, Math.floor(state.currentSample || 0)),
-        activePreset: state.activePreset,
-        speed: state.speed,
         reverb: state.reverb,
-        reverbMode: state.reverbMode,
-        reverbVocal: state.reverbVocal,
-        reverbBeat: state.reverbBeat,
-        reverbProfile: state.reverbProfile,
-        reverbPreDelay: state.reverbPreDelay,
-        reverbDucking: state.reverbDucking,
-        pitchOn: state.pitchOn,
-        pitchSemitones: state.pitchSemitones,
         bass: state.bass,
-        autoLoudness: state.autoLoudness,
-        subMonoOn: state.subMonoOn,
-        declipOn: state.declipOn,
-        beatIntensity: state.beatIntensity,
-        vocalIntensity: state.vocalIntensity,
         hfSmooth: state.hfSmooth,
         volume: state.volume,
         loop: state.loop
@@ -4325,42 +1997,8 @@
           fileName,
           mimeType: mimeType || 'audio/*',
           fileBuffer: arrayBuffer,
-          stemsReady: false,
-          vocalL: null,
-          vocalR: null,
-          modelName: '',
-          provider: '',
-          engine: '',
           updatedAt: Date.now()
         });
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => reject(tx.error);
-      });
-    } catch (_) {}
-  }
-
-  async function saveSeparatedStemsToStateDb(vocalL, vocalR, modelName, provider, engine) {
-    try {
-      if (!activeTabSessionId || !vocalL || !vocalR) return;
-      // Keep mobile Safari/Chrome IndexedDB footprint safe (skip oversized >120MB raw stems; raw file still reloads & separates)
-      if ((vocalL.byteLength + vocalR.byteLength) > 120 * 1024 * 1024) return;
-      const db = await openStateDb();
-      await new Promise((resolve, reject) => {
-        const tx = db.transaction(STATE_STORE, 'readwrite');
-        const store = tx.objectStore(STATE_STORE);
-        const getReq = store.get(activeTabSessionId);
-        getReq.onsuccess = () => {
-          const rec = getReq.result;
-          if (!rec) return;
-          rec.stemsReady = true;
-          rec.vocalL = vocalL;
-          rec.vocalR = vocalR;
-          rec.modelName = modelName || '';
-          rec.provider = provider || '';
-          rec.engine = engine || '';
-          rec.updatedAt = Date.now();
-          store.put(rec);
-        };
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error);
       });
@@ -4426,23 +2064,8 @@
     holdSessionLock(savedId);
 
     if (savedUi && typeof savedUi === 'object') {
-      state.activePreset = typeof savedUi.activePreset === 'string' ? savedUi.activePreset : null;
-      if (typeof savedUi.speed === 'number') state.speed = savedUi.speed;
       if (typeof savedUi.reverb === 'number') state.reverb = savedUi.reverb;
-      if (typeof savedUi.reverbMode === 'string') state.reverbMode = savedUi.reverbMode;
-      if (typeof savedUi.reverbVocal === 'number') state.reverbVocal = savedUi.reverbVocal;
-      if (typeof savedUi.reverbBeat === 'number') state.reverbBeat = savedUi.reverbBeat;
-      if (typeof savedUi.reverbProfile === 'string') state.reverbProfile = savedUi.reverbProfile;
-      if (typeof savedUi.reverbPreDelay === 'number') state.reverbPreDelay = savedUi.reverbPreDelay;
-      if (typeof savedUi.reverbDucking === 'number') state.reverbDucking = savedUi.reverbDucking;
-      if (typeof savedUi.pitchOn === 'boolean') state.pitchOn = savedUi.pitchOn;
-      if (typeof savedUi.pitchSemitones === 'number') state.pitchSemitones = savedUi.pitchSemitones;
       if (typeof savedUi.bass === 'number') state.bass = savedUi.bass;
-      if (typeof savedUi.autoLoudness === 'boolean') state.autoLoudness = savedUi.autoLoudness;
-      if (typeof savedUi.subMonoOn === 'boolean') state.subMonoOn = savedUi.subMonoOn;
-      if (typeof savedUi.declipOn === 'boolean') state.declipOn = savedUi.declipOn;
-      if (typeof savedUi.beatIntensity === 'number') state.beatIntensity = savedUi.beatIntensity;
-      if (typeof savedUi.vocalIntensity === 'number') state.vocalIntensity = savedUi.vocalIntensity;
       if (typeof savedUi.hfSmooth === 'number') state.hfSmooth = savedUi.hfSmooth;
       if (typeof savedUi.volume === 'number') state.volume = savedUi.volume;
       if (typeof savedUi.loop === 'boolean') state.loop = savedUi.loop;
@@ -4463,64 +2086,7 @@
       if (window.__ialUserReplacedTrack) return;
 
       const preserveSample = Math.max(0, Math.min(decoded.length - 1, Number(savedUi.currentSample) || 0));
-      const hasCachedStems = Boolean(
-        rec.stemsReady && rec.vocalL && rec.vocalR && rec.vocalL.length === decoded.length && rec.vocalR.length === decoded.length
-      );
-      await loadBufferIntoStudio(decoded, rec.fileName || savedUi.trackName || 'track', {
-        preserveSample,
-        skipSeparation: hasCachedStems
-      });
-
-      if (hasCachedStems && !window.__ialUserReplacedTrack) {
-        const origL = decoded.getChannelData(0);
-        const origR = decoded.numberOfChannels > 1 ? decoded.getChannelData(1) : origL;
-        const len = decoded.length;
-        const vocalL = rec.vocalL instanceof Float32Array ? rec.vocalL : new Float32Array(rec.vocalL);
-        const vocalR = rec.vocalR instanceof Float32Array ? rec.vocalR : new Float32Array(rec.vocalR);
-        const beatL = new Float32Array(len);
-        const beatR = new Float32Array(len);
-        for (let i = 0; i < len; i++) {
-          beatL[i] = origL[i] - vocalL[i];
-          beatR[i] = origR[i] - vocalR[i];
-        }
-        stemState.separating = false;
-        stemState.liveReady = true;
-        stemState.ready = true;
-        stemState.beatL = beatL;
-        stemState.beatR = beatR;
-        stemState.vocalL = vocalL;
-        stemState.vocalR = vocalR;
-        stemState.modelName = rec.modelName || 'UVR-MDX-NET-Voc_FT';
-        stemState.provider = rec.provider || 'Restored';
-        stemState.engine = rec.engine || '';
-
-        if (audioCtx && state.useFallback) {
-          const bBuf = audioCtx.createBuffer(2, len, decoded.sampleRate);
-          bBuf.copyToChannel(beatL, 0);
-          bBuf.copyToChannel(beatR, 1);
-          const vBuf = audioCtx.createBuffer(2, len, decoded.sampleRate);
-          vBuf.copyToChannel(vocalL, 0);
-          vBuf.copyToChannel(vocalR, 1);
-          stemState.beatBuffer = bBuf;
-          stemState.vocalBuffer = vBuf;
-        }
-
-        if (stretchNode) {
-          const bLC = new Float32Array(beatL);
-          const bRC = new Float32Array(beatR);
-          const vLC = new Float32Array(vocalL);
-          const vRC = new Float32Array(vocalR);
-          stretchNode.port.postMessage(
-            { type: 'loadStems', beatL: bLC, beatR: bRC, vocalL: vLC, vocalR: vRC, immediate: true },
-            [bLC.buffer, bRC.buffer, vLC.buffer, vRC.buffer]
-          );
-          if (preserveSample > 0) {
-            stretchNode.port.postMessage({ type: 'seek', pos: preserveSample });
-          }
-        }
-        el.trackMeta.textContent = `${stemState.baseMeta} · Neural Stems Ready (${stemState.provider})`;
-        applyDSP(true);
-      }
+      await loadBufferIntoStudio(decoded, rec.fileName || savedUi.trackName || 'track', { preserveSample });
     } catch (err) {
       console.warn('[SessionPersistence] Could not restore session:', err);
       el.waveformDecoding.classList.add('hidden');
@@ -4529,13 +2095,13 @@
   }
 
   // =========================================================================
-  // 6. REAL-TIME DSP UPDATES & EXPOSED SMOOTH BASS CONTROL (0..100)
+  // 6. REAL-TIME DSP UPDATES & PUBLIC API
   // =========================================================================
   function applyBassDSP(immediate = false) {
     if (!audioCtx || !analyserFFT) return;
     const now = audioCtx.currentTime;
-    const tc = immediate ? 0.002 : 0.030; // 30 ms click-free smoothing time constant
-    const effBass = computeEffectiveBassAmount(state.bass, state.volume, state.autoLoudness);
+    const tc = immediate ? 0.002 : 0.030;
+    const effBass = Math.max(0, Math.min(100, state.bass)) / 100.0;
     const mudCutDb = -2.5 * effBass;
     const subDriveGain = 1.25 * Math.pow(effBass, 0.88);
 
@@ -4548,34 +2114,18 @@
       fbBassGain.gain.setTargetAtTime(1.55 * Math.pow(effBass, 0.88), now, tc);
       fbMainMudEq260.gain.setTargetAtTime(mudCutDb, now, tc);
     }
-    if (subMonoNode) {
-      subMonoNode.parameters.get('mix').setTargetAtTime(state.subMonoOn ? 1.0 : 0.0, now, tc);
-    }
   }
 
-  // Smooth public API for Bass Boost (0 to 100) using setTargetAtTime(..., 0.03)
   function setBassBoost(amount) {
     const clamped = Math.max(0, Math.min(100, Number(amount) || 0));
     state.bass = Math.round(clamped);
-    clearActivePreset();
     if (el.sliderBass) {
       el.sliderBass.value = state.bass;
       el.sliderBass.style.setProperty('--val-p', (state.bass / 100).toFixed(6));
     }
-    if (el.valBass) {
-      el.valBass.textContent = `+${state.bass}%`;
-    }
-    document.querySelectorAll('.preset-pill').forEach(btn => btn.classList.remove('active'));
+    if (el.valBass) el.valBass.textContent = `+${state.bass}%`;
     applyBassDSP(false);
     saveTabUiState(true);
-  }
-
-  function applyPreset(presetId) {
-    const p = STUDIO_PRESETS[presetId];
-    if (!p) return;
-    Object.assign(state, p);
-    state.activePreset = presetId;
-    syncUI();
   }
 
   function applyDSP(immediate = false) {
@@ -4583,57 +2133,20 @@
     const now = audioCtx.currentTime;
     const tc = immediate ? 0.002 : 0.030;
 
-    const splitActive = state.reverbMode === 'split' && stemState.ready;
-    if (conditionerNode) {
-      conditionerNode.parameters.get('declip').setTargetAtTime(state.declipOn ? 1.0 : 0.0, now, tc);
-      conditionerNode.port.postMessage({ splitMode: splitActive });
+    if (playerNode) {
+      playerNode.port.postMessage({ type: 'params', loop: state.loop });
     }
 
-    // 1. Speed, Pitch & Sample-Locked Beat/Vocal Stem Gains
-    const beatGain = stemPctToGain(state.beatIntensity);
-    const vocalGain = stemPctToGain(state.vocalIntensity);
-    if (stretchNode) {
-      stretchNode.port.postMessage({
-        type: 'params',
-        speed: state.speed,
-        pitchOn: state.pitchOn,
-        pitchSemitones: state.pitchSemitones,
-        loop: state.loop,
-        splitReverb: splitActive
-      });
-      stretchNode.parameters.get('beatGain').setTargetAtTime(beatGain, now, tc);
-      stretchNode.parameters.get('vocalGain').setTargetAtTime(vocalGain, now, tc);
-    } else {
-      if (fbSource) fbSource.playbackRate.setTargetAtTime(state.speed, now, tc);
-      if (fbBeatSource) fbBeatSource.playbackRate.setTargetAtTime(state.speed, now, tc);
-      if (fbVocalSource) fbVocalSource.playbackRate.setTargetAtTime(state.speed, now, tc);
-      if (fbBeatGain && fbVocalGain) {
-        fbBeatGain.gain.setTargetAtTime(beatGain, now, tc);
-        fbVocalGain.gain.setTargetAtTime(vocalGain, now, tc);
-      }
-    }
-
-    // 3. Upgraded Velvet Sub-Bass + Main Path Mud Cut + Auto-Loudness + Sub-Mono Maker
     applyBassDSP(immediate);
 
-    // 4. Flagship Hybrid Spatial Reverb (Combined vs Split Vocal/Beat, 4 Profiles, Pre-Delay, Ducking)
-    const mix = (splitActive ? Math.max(state.reverbVocal, state.reverbBeat) : state.reverb) / 100.0;
-    const vMix = state.reverbVocal / 100.0;
-    const bMix = state.reverbBeat / 100.0;
-    const duckAmt = state.reverbDucking / 100.0;
+    const mix = state.reverb / 100.0;
     if (reverbNode) {
-      reverbNode.port.postMessage({ profile: state.reverbProfile, splitMode: splitActive });
-      reverbNode.parameters.get('mix').setTargetAtTime(state.reverb / 100.0, now, tc);
-      reverbNode.parameters.get('vocalMix').setTargetAtTime(vMix, now, tc);
-      reverbNode.parameters.get('beatMix').setTargetAtTime(bMix, now, tc);
-      reverbNode.parameters.get('ducking').setTargetAtTime(duckAmt, now, tc);
-      reverbNode.parameters.get('preDelayMs').setTargetAtTime(state.reverbPreDelay, now, tc);
+      reverbNode.parameters.get('mix').setTargetAtTime(mix, now, tc);
     } else if (fbWetGain && fbDryGain) {
       fbWetGain.gain.setTargetAtTime(Math.pow(mix, 0.82) * 1.1, now, tc);
       fbDryGain.gain.setTargetAtTime(1.0 - 0.35 * mix * mix, now, tc);
     }
 
-    // 5. Adaptive High-Frequency Smoothness (reverb-aware)
     const smoothAmt = state.hfSmooth / 100.0;
     if (hfSmoothNode) {
       hfSmoothNode.parameters.get('amount').setTargetAtTime(smoothAmt, now, tc);
@@ -4643,104 +2156,31 @@
       fbHfSibEq.gain.setTargetAtTime(-6.0 * smoothAmt, now, tc);
     }
 
-    // 6. Headroom Restore (*2.0) + Track Volume -> Soft Guard -> Master Compressor -> 2x Limiter & A/B
     const volGain = volumeToGain(state.volume);
     if (masterVolGain && limiterNode) {
       masterVolGain.gain.setTargetAtTime(volGain * 2.0, now, tc);
       limiterNode.parameters.get('volume').setTargetAtTime(1.0, now, tc);
-      limiterNode.parameters.get('abCompare').setTargetAtTime(state.abCompare ? 1.0 : 0.0, now, 0.002);
     } else if (fbVolGain) {
       fbVolGain.gain.setTargetAtTime(volGain, now, tc);
     }
   }
 
-  // Expose controlled DSP API for external integration / testing
   window.InfiniteAudioLabs = {
     setBassBoost,
-    setAutoLoudness(enabled) {
-      state.autoLoudness = Boolean(enabled);
-      clearActivePreset();
-      syncUI();
-    },
-    setSubMono(enabled) {
-      state.subMonoOn = Boolean(enabled);
-      clearActivePreset();
-      syncUI();
-    },
-    setDeclip(enabled) {
-      state.declipOn = Boolean(enabled);
-      clearActivePreset();
-      syncUI();
-    },
-    setBeatIntensity(pct) {
-      state.beatIntensity = Math.max(0, Math.min(200, Math.round(Number(pct) || 0)));
-      clearActivePreset();
-      syncUI();
-    },
-    setVocalIntensity(pct) {
-      state.vocalIntensity = Math.max(0, Math.min(200, Math.round(Number(pct) || 0)));
-      clearActivePreset();
+    setReverb(pct) {
+      state.reverb = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
       syncUI();
     },
     setHighFreqSmoothness(pct) {
       state.hfSmooth = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
-      clearActivePreset();
       syncUI();
     },
-    setReverbMode(mode) {
-      state.reverbMode = mode === 'split' ? 'split' : 'combined';
-      clearActivePreset();
+    setVolume(pct) {
+      state.volume = Math.max(0, Math.min(150, Math.round(Number(pct) || 0)));
       syncUI();
-    },
-    setReverbProfile(profile) {
-      if (REVERB_PROFILE_DEFAULTS[profile] !== undefined) {
-        state.reverbProfile = profile;
-        state.reverbPreDelay = REVERB_PROFILE_DEFAULTS[profile];
-        clearActivePreset();
-        syncUI();
-      }
-    },
-    setReverbDucking(pct) {
-      state.reverbDucking = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
-      clearActivePreset();
-      syncUI();
-    },
-    setReverbPreDelay(ms) {
-      state.reverbPreDelay = Math.max(0, Math.min(80, Math.round(Number(ms) || 0)));
-      clearActivePreset();
-      syncUI();
-    },
-    setVocalReverb(pct) {
-      state.reverbVocal = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
-      clearActivePreset();
-      syncUI();
-    },
-    setBeatReverb(pct) {
-      state.reverbBeat = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
-      clearActivePreset();
-      syncUI();
-    },
-    setABCompare(enabled) {
-      state.abCompare = Boolean(enabled);
-      syncUI();
-    },
-    applyPreset(name) {
-      applyPreset(name);
     },
     getState() {
       return { ...state };
-    },
-    measureIntegratedLufs(left, right, sr) {
-      return BS1770LoudnessCore.measureIntegratedLUFS(left, right || left, sr || state.sampleRate);
-    },
-    getSeparationStatus() {
-      return {
-        engine: stemState.engine,
-        provider: stemState.provider,
-        separating: stemState.separating,
-        liveReady: stemState.liveReady,
-        ready: stemState.ready
-      };
     }
   };
 
@@ -4757,70 +2197,41 @@
     state.currentSample = pos;
     state.isPlaying = true;
 
-    if (stretchNode) {
-      stretchNode.port.postMessage({ type: 'play', pos });
+    if (playerNode) {
+      playerNode.port.postMessage({ type: 'play', pos });
     } else {
       stopFallback();
       fbStartCtxTime = audioCtx.currentTime;
       fbStartOffset = pos / decodedBuffer.sampleRate;
-      if (stemState.ready && stemState.beatBuffer && stemState.vocalBuffer && fbBeatGain && fbVocalGain) {
-        fbBeatSource = audioCtx.createBufferSource();
-        fbBeatSource.buffer = stemState.beatBuffer;
-        fbBeatSource.loop = state.loop;
-        fbBeatSource.playbackRate.value = state.speed;
-        fbBeatSource.connect(fbBeatGain);
-
-        fbVocalSource = audioCtx.createBufferSource();
-        fbVocalSource.buffer = stemState.vocalBuffer;
-        fbVocalSource.loop = state.loop;
-        fbVocalSource.playbackRate.value = state.speed;
-        fbVocalSource.connect(fbVocalGain);
-
-        fbBeatSource.start(0, fbStartOffset);
-        fbVocalSource.start(0, fbStartOffset);
-        fbBeatSource.onended = () => {
-          if (state.isPlaying && !state.loop) {
-            state.isPlaying = false;
-            state.currentSample = 0;
-            updatePlayUI();
-          }
-        };
-      } else {
-        fbSource = audioCtx.createBufferSource();
-        fbSource.buffer = decodedBuffer;
-        fbSource.loop = state.loop;
-        fbSource.playbackRate.value = state.speed;
-        fbSource.connect(fbSourceBus);
-        fbSource.start(0, fbStartOffset);
-        fbSource.onended = () => {
-          if (state.isPlaying && !state.loop) {
-            state.isPlaying = false;
-            state.currentSample = 0;
-            updatePlayUI();
-          }
-        };
-      }
+      fbSource = audioCtx.createBufferSource();
+      fbSource.buffer = decodedBuffer;
+      fbSource.loop = state.loop;
+      fbSource.connect(fbSourceBus);
+      fbSource.start(0, fbStartOffset);
+      fbSource.onended = () => {
+        if (state.isPlaying && !state.loop) {
+          state.isPlaying = false;
+          state.currentSample = 0;
+          updatePlayUI();
+        }
+      };
     }
     updatePlayUI();
   }
 
   function stopFallback() {
-    [fbSource, fbBeatSource, fbVocalSource].forEach((node) => {
-      if (node) {
-        try { node.onended = null; node.stop(); node.disconnect(); } catch (_) {}
-      }
-    });
-    fbSource = null;
-    fbBeatSource = null;
-    fbVocalSource = null;
+    if (fbSource) {
+      try { fbSource.onended = null; fbSource.stop(); fbSource.disconnect(); } catch (_) {}
+      fbSource = null;
+    }
   }
 
   function pausePlayback() {
     if (!state.isPlaying) return;
-    if (stretchNode) {
-      stretchNode.port.postMessage({ type: 'pause' });
-    } else if ((fbSource || fbBeatSource) && decodedBuffer) {
-      const elapsed = (audioCtx.currentTime - fbStartCtxTime) * state.speed;
+    if (playerNode) {
+      playerNode.port.postMessage({ type: 'pause' });
+    } else if (fbSource && decodedBuffer) {
+      const elapsed = audioCtx.currentTime - fbStartCtxTime;
       const sec = (fbStartOffset + elapsed) % decodedBuffer.duration;
       state.currentSample = Math.floor(sec * decodedBuffer.sampleRate);
       stopFallback();
@@ -4836,11 +2247,8 @@
     const targetSample = Math.floor(clamped * decodedBuffer.length);
     state.currentSample = targetSample;
     saveTabUiState(true);
-    if (stemState.separating && stemWorker) {
-      stemWorker.postMessage({ type: 'reprioritize', jobId: stemState.jobId, sample: targetSample });
-    }
-    if (stretchNode) {
-      stretchNode.port.postMessage({ type: 'seek', pos: targetSample });
+    if (playerNode) {
+      playerNode.port.postMessage({ type: 'seek', pos: targetSample });
     } else if (state.isPlaying) {
       startPlayback(targetSample);
     }
@@ -4848,371 +2256,20 @@
 
   function skipBySeconds(deltaSec) {
     if (!decodedBuffer) return;
-    const deltaSamples = Math.round(deltaSec * state.speed * decodedBuffer.sampleRate);
+    const deltaSamples = Math.round(deltaSec * decodedBuffer.sampleRate);
     const nextSample = Math.max(0, Math.min(decodedBuffer.length - 1, state.currentSample + deltaSamples));
     state.currentSample = nextSample;
     saveTabUiState(true);
-    if (stemState.separating && stemWorker) {
-      stemWorker.postMessage({ type: 'reprioritize', jobId: stemState.jobId, sample: nextSample });
-    }
-    if (stretchNode) {
-      stretchNode.port.postMessage({ type: 'seek', pos: nextSample });
+    if (playerNode) {
+      playerNode.port.postMessage({ type: 'seek', pos: nextSample });
     } else if (state.isPlaying) {
       startPlayback(nextSample);
     }
   }
 
   // =========================================================================
-  // 8. UNIVERSAL CLIENT-SIDE SEPARATION ENGINE (WEBGPU -> WASM SIMD)
+  // 8. TRACK LOADING
   // =========================================================================
-  const offlineResampleSupportCache = new Map();
-
-  function detectPlatformProfile() {
-    const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
-    const maxTouch = (typeof navigator !== 'undefined' && navigator.maxTouchPoints) || 0;
-    const isIOS = /iPhone|iPad|iPod/i.test(ua) || (/Macintosh/i.test(ua) && maxTouch > 1);
-    const isAndroid = /Android/i.test(ua);
-    const isMobile = isIOS || isAndroid || /webOS|BlackBerry|IEMobile|Opera Mini/i.test(ua);
-    let os = 'Desktop';
-    if (isIOS) os = 'iOS';
-    else if (isAndroid) os = 'Android';
-    else if (/Windows/i.test(ua)) os = 'Windows';
-    else if (/Macintosh|Mac OS/i.test(ua)) os = 'macOS';
-    else if (/Linux/i.test(ua)) os = 'Linux';
-    const cores = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 2;
-    const deviceMemory = (typeof navigator !== 'undefined' && navigator.deviceMemory) || (isMobile ? 4 : 8);
-    return {
-      os,
-      isIOS,
-      isAndroid,
-      isMobile,
-      platformLabel: isMobile ? `${os} Mobile` : `${os} (${cores}C)`,
-      crossOriginIsolated: Boolean(window.crossOriginIsolated),
-      deviceMemory,
-      cores
-    };
-  }
-
-  function resolveStemWaiters() {
-    if (stemWaiters.length === 0) return;
-    const list = stemWaiters.splice(0, stemWaiters.length);
-    for (let i = 0; i < list.length; i++) list[i]();
-  }
-
-  function waitForStemSeparation() {
-    if (!stemState.separating) return Promise.resolve();
-    return new Promise((resolve) => stemWaiters.push(resolve));
-  }
-
-  async function canUseZeroPhaseOfflineResample(srcRate) {
-    if (offlineResampleSupportCache.has(srcRate)) {
-      return offlineResampleSupportCache.get(srcRate);
-    }
-    const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
-    if (!OAC) {
-      offlineResampleSupportCache.set(srcRate, false);
-      return false;
-    }
-    try {
-      const inLen = 512;
-      const centerIn = 256;
-      const outLen = Math.max(64, Math.round(inLen * (44100 / srcRate)));
-      const ctx = new OAC(1, outLen, 44100);
-      const buf = ctx.createBuffer(1, inLen, srcRate);
-      buf.getChannelData(0)[centerIn] = 1.0;
-      const src = ctx.createBufferSource();
-      src.buffer = buf;
-      src.connect(ctx.destination);
-      src.start(0);
-      const rendered = await ctx.startRendering();
-      const ch = rendered.getChannelData(0);
-      let maxIdx = 0;
-      let maxVal = -1;
-      for (let i = 0; i < ch.length; i++) {
-        const v = Math.abs(ch[i]);
-        if (v > maxVal) { maxVal = v; maxIdx = i; }
-      }
-      const expected = centerIn * (44100 / srcRate);
-      const ok = maxVal > 0.4 && Math.abs(maxIdx - expected) <= 0.8;
-      offlineResampleSupportCache.set(srcRate, ok);
-      return ok;
-    } catch (_) {
-      offlineResampleSupportCache.set(srcRate, false);
-      return false;
-    }
-  }
-
-  async function resampleTo44kOffline(buffer) {
-    const srcRate = buffer.sampleRate;
-    if (srcRate === 44100) return null;
-    if (!(await canUseZeroPhaseOfflineResample(srcRate))) return null;
-    const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
-    const targetLen = Math.max(1, Math.round(buffer.length * (44100 / srcRate)));
-    const ctx = new OAC(2, targetLen, 44100);
-    const src = ctx.createBufferSource();
-    src.buffer = buffer;
-    src.connect(ctx.destination);
-    src.start(0);
-    const rendered = await ctx.startRendering();
-    return {
-      left: new Float32Array(rendered.getChannelData(0)),
-      right: new Float32Array(rendered.numberOfChannels > 1 ? rendered.getChannelData(1) : rendered.getChannelData(0))
-    };
-  }
-
-  function ensureStemWorker() {
-    if (stemWorker) return stemWorker;
-    stemWorker = new Worker(STEM_WORKER_URL, { type: 'module' });
-    stemWorker.onerror = (err) => {
-      console.error('[NeuralStemWorker] Worker error:', err);
-      document.body.classList.remove('is-separating');
-      stemState.separating = false;
-      stemState.ready = stemState.liveReady;
-      resolveStemWaiters();
-      el.trackMeta.textContent = `${stemState.baseMeta} · Neural Stems Unavailable`;
-      if (!isExporting) el.exportProgress.classList.remove('visible');
-      showToast(`Neural worker error: ${err?.message || 'Check console / serve over HTTP(S)'}`, true);
-    };
-    stemWorker.onmessage = (e) => {
-      const d = e.data;
-      if (!d || d.jobId !== stemState.jobId) return;
-
-      if (d.type === 'progress') {
-        el.trackMeta.textContent = `${stemState.baseMeta} · ${d.detail}`;
-        if (!isExporting) {
-          el.exportProgress.classList.add('visible');
-          el.exportStatus.textContent = d.detail;
-          el.exportPct.textContent = `${d.pct}%`;
-          el.exportBar.style.width = `${d.pct}%`;
-        }
-      } else if (d.type === 'chunk') {
-        if (!decodedBuffer || !stemState.vocalL || !stemState.beatL) return;
-        const origL = decodedBuffer.getChannelData(0);
-        const origR = decodedBuffer.numberOfChannels > 1 ? decodedBuffer.getChannelData(1) : origL;
-        const start = d.origStart;
-        const count = Math.min(d.vocalL.length, origL.length - start);
-        if (count <= 0) return;
-
-        const bSliceL = new Float32Array(count);
-        const bSliceR = new Float32Array(count);
-        const vSliceL = d.vocalL;
-        const vSliceR = d.vocalR;
-        for (let i = 0; i < count; i++) {
-          const gi = start + i;
-          const vL = vSliceL[i];
-          const vR = vSliceR[i];
-          stemState.vocalL[gi] = vL;
-          stemState.vocalR[gi] = vR;
-          const bL = origL[gi] - vL;
-          const bR = origR[gi] - vR;
-          stemState.beatL[gi] = bL;
-          stemState.beatR[gi] = bR;
-          bSliceL[i] = bL;
-          bSliceR[i] = bR;
-        }
-
-        const isFirst = !stemState.liveReady;
-        stemState.liveReady = true;
-        stemState.ready = true;
-        stemState.engine = d.engine || stemState.engine;
-        stemState.provider = d.provider || stemState.provider;
-
-        if (stretchNode) {
-          const vCopyL = new Float32Array(vSliceL.subarray(0, count));
-          const vCopyR = new Float32Array(vSliceR.subarray(0, count));
-          stretchNode.port.postMessage(
-            { type: 'patchStems', origStart: start, beatL: bSliceL, beatR: bSliceR, vocalL: vCopyL, vocalR: vCopyR },
-            [bSliceL.buffer, bSliceR.buffer, vCopyL.buffer, vCopyR.buffer]
-          );
-        }
-
-        if (isFirst) {
-          applyDSP(false);
-          showToast(`Live Beat/Vocal mix ready (${d.provider}) · finishing track in background`);
-        }
-      } else if (d.type === 'done') {
-        if (!decodedBuffer) return;
-        const len = decodedBuffer.length;
-        document.body.classList.remove('is-separating');
-        stemState.separating = false;
-        stemState.liveReady = true;
-        stemState.ready = true;
-        stemState.modelName = d.modelName;
-        stemState.engine = d.engine || stemState.engine;
-        stemState.provider = d.provider;
-        resolveStemWaiters();
-
-        if (d.stats) {
-          console.info(
-            `[Separation Benchmark] Platform: ${d.stats.platform} | Engine: ${d.stats.engine} | Provider/Threads: ${d.stats.providerDetail} | Batch: ${d.stats.batchSize} | Chunks: ${d.stats.chunks} | TimeToFirstAudio: ${d.stats.timeToFirstAudioMs}ms | Resample: ${d.stats.resampleMs}ms | STFT: ${d.stats.stftMs}ms | Inference: ${d.stats.inferenceMs}ms | iSTFT: ${d.stats.istftMs}ms | Total: ${(d.stats.totalMs / 1000).toFixed(2)}s`
-          );
-        }
-
-        if (audioCtx && state.useFallback && stemState.beatL && stemState.vocalL) {
-          const sr = decodedBuffer.sampleRate;
-          const bBuf = audioCtx.createBuffer(2, len, sr);
-          bBuf.copyToChannel(stemState.beatL, 0);
-          bBuf.copyToChannel(stemState.beatR, 1);
-          const vBuf = audioCtx.createBuffer(2, len, sr);
-          vBuf.copyToChannel(stemState.vocalL, 0);
-          vBuf.copyToChannel(stemState.vocalR, 1);
-          stemState.beatBuffer = bBuf;
-          stemState.vocalBuffer = vBuf;
-          if (state.isPlaying && fbSource) {
-            const elapsed = (audioCtx.currentTime - fbStartCtxTime) * state.speed;
-            const curSample = Math.floor(((fbStartOffset + elapsed) % decodedBuffer.duration) * sr);
-            startPlayback(curSample);
-          }
-        }
-
-        if (stretchNode) {
-          stretchNode.port.postMessage({ type: 'completeStems' });
-        }
-
-        el.trackMeta.textContent = `${stemState.baseMeta} · Neural Stems Ready (${d.provider})`;
-        if (!isExporting) {
-          el.exportBar.style.width = '100%';
-          el.exportPct.textContent = '100%';
-          el.exportStatus.textContent = `Neural Stems Ready (${d.modelName} · ${d.provider})`;
-          setTimeout(() => {
-            if (!isExporting && !stemState.separating) el.exportProgress.classList.remove('visible');
-          }, 1800);
-        }
-        if (el.reverbSplitNotice) el.reverbSplitNotice.hidden = true;
-        applyDSP(false);
-        saveSeparatedStemsToStateDb(stemState.vocalL, stemState.vocalR, d.modelName, d.provider, d.engine);
-        saveTabUiState(true);
-        showToast(`Vocals & Beat separated (${d.provider})`);
-      } else if (d.type === 'error') {
-        document.body.classList.remove('is-separating');
-        stemState.separating = false;
-        stemState.ready = stemState.liveReady;
-        resolveStemWaiters();
-        el.trackMeta.textContent = `${stemState.baseMeta} · Neural Stems Unavailable`;
-        if (!isExporting) el.exportProgress.classList.remove('visible');
-        showToast(`Neural stem separation unavailable (${d.message}). Other studio controls remain active.`, true);
-      }
-    };
-    return stemWorker;
-  }
-
-  function prewarmStemEngineIfCached() {
-    if (window.location.protocol === 'file:') return;
-    try {
-      const worker = ensureStemWorker();
-      worker.postMessage({ type: 'prewarm', runtimeInfo: detectPlatformProfile() });
-    } catch (_) {}
-  }
-
-  if (typeof window !== 'undefined' && window.location.protocol !== 'file:') {
-    const schedulePrewarm = () => {
-      if (typeof requestIdleCallback === 'function') {
-        requestIdleCallback(prewarmStemEngineIfCached, { timeout: 2500 });
-      } else {
-        setTimeout(prewarmStemEngineIfCached, 1200);
-      }
-    };
-    if (document.readyState === 'complete') schedulePrewarm();
-    else window.addEventListener('load', schedulePrewarm, { once: true });
-  }
-
-  const SeparationEngine = {
-    async start(buffer, baseMeta) {
-      stemState.jobId += 1;
-      const jobId = stemState.jobId;
-      if (stemWorker) {
-        try { stemWorker.postMessage({ type: 'abort', jobId: jobId - 1 }); } catch (_) {}
-      }
-      resolveStemWaiters();
-
-      const len = buffer.length;
-      document.body.classList.add('is-separating');
-      stemState.separating = true;
-      stemState.liveReady = false;
-      stemState.ready = false;
-      stemState.beatL = new Float32Array(len);
-      stemState.beatR = new Float32Array(len);
-      stemState.vocalL = new Float32Array(len);
-      stemState.vocalR = new Float32Array(len);
-      stemState.beatBuffer = null;
-      stemState.vocalBuffer = null;
-      stemState.modelName = '';
-      stemState.provider = '';
-      stemState.engine = '';
-      stemState.baseMeta = baseMeta;
-
-      if (window.location.protocol === 'file:') {
-        stemState.separating = false;
-        resolveStemWaiters();
-        el.trackMeta.textContent = `${baseMeta} · Open via http:// or https:// for AI Stems`;
-        showToast('Open via http://localhost or https:// to run Neural Vocal/Beat separation.', true);
-        return;
-      }
-
-      const profile = detectPlatformProfile();
-      el.trackMeta.textContent = `${baseMeta} · Starting Neural Separation...`;
-      if (!isExporting) {
-        el.exportProgress.classList.add('visible');
-        el.exportStatus.textContent = 'Preparing Neural Vocal/Beat Engine...';
-        el.exportPct.textContent = '0%';
-        el.exportBar.style.width = '0%';
-      }
-
-      // 100% In-Browser WebGPU (prewarmed single-shape / discrete auto-batch) -> Multi-Threaded WASM SIMD -> 1T Fallback
-      try {
-        const worker = ensureStemWorker();
-        let left;
-        let right;
-        let preResampled44k = false;
-        let resampleMs = 0;
-
-        if (buffer.sampleRate !== 44100) {
-          const tRes0 = performance.now();
-          const resampled = await resampleTo44kOffline(buffer);
-          if (jobId !== stemState.jobId) return;
-          if (resampled) {
-            left = resampled.left;
-            right = resampled.right;
-            preResampled44k = true;
-            resampleMs = Math.round(performance.now() - tRes0);
-          }
-        }
-        if (!preResampled44k) {
-          left = new Float32Array(buffer.getChannelData(0));
-          right = new Float32Array(buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : buffer.getChannelData(0));
-        }
-
-        worker.postMessage(
-          {
-            type: 'separate',
-            jobId,
-            sampleRate: buffer.sampleRate,
-            origLen: buffer.length,
-            playheadSample: state.currentSample,
-            preResampled44k,
-            resampleMs,
-            runtimeInfo: profile,
-            left,
-            right
-          },
-          [left.buffer, right.buffer]
-        );
-      } catch (err) {
-        if (jobId !== stemState.jobId) return;
-        document.body.classList.remove('is-separating');
-        stemState.separating = false;
-        resolveStemWaiters();
-        el.trackMeta.textContent = `${baseMeta} · Neural Stems Unavailable`;
-        if (!isExporting) el.exportProgress.classList.remove('visible');
-        showToast('Could not start neural separation worker. Other studio controls remain active.', true);
-      }
-    }
-  };
-
-  function startNeuralStemSeparation(buffer, baseMeta) {
-    return SeparationEngine.start(buffer, baseMeta);
-  }
-
   async function loadBufferIntoStudio(buffer, name, opts = {}) {
     await ensureAudioGraph(false);
     pausePlayback();
@@ -5222,20 +2279,19 @@
     state.hasTrack = true;
     state.durationSec = buffer.duration;
     state.currentSample = Math.max(0, Math.min(buffer.length - 1, opts.preserveSample || 0));
-    window.__ialHasTrack = true;
 
     const left = buffer.getChannelData(0);
     const right = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : left;
 
-    if (stretchNode) {
+    if (playerNode) {
       const leftCopy = new Float32Array(left);
       const rightCopy = new Float32Array(right);
-      stretchNode.port.postMessage(
+      playerNode.port.postMessage(
         { type: 'load', left: leftCopy, right: rightCopy },
         [leftCopy.buffer, rightCopy.buffer]
       );
       if (state.currentSample > 0) {
-        stretchNode.port.postMessage({ type: 'seek', pos: state.currentSample });
+        playerNode.port.postMessage({ type: 'seek', pos: state.currentSample });
       }
     }
 
@@ -5259,28 +2315,12 @@
     waveformPeaks = peaks;
     if (typeof rebuildWaveformCache === 'function') rebuildWaveformCache();
 
-    // Fast upload-time clip scanner for De-Clipper indicator
-    let clipCount = 0;
-    const scanStep = Math.max(1, Math.floor(left.length / 60000));
-    let pL = 0, pR = 0;
-    for (let i = 0; i < left.length; i += scanStep) {
-      const aL = Math.abs(left[i]);
-      const aR = Math.abs(right[i]);
-      if (aL >= 0.985 || (scanStep === 1 && aL > 0.88 && Math.abs(left[i] - pL) < 1e-4) ||
-          aR >= 0.985 || (scanStep === 1 && aR > 0.88 && Math.abs(right[i] - pR) < 1e-4)) {
-        clipCount++;
-      }
-      pL = left[i]; pR = right[i];
-    }
-    if (el.clipBadge) el.clipBadge.hidden = clipCount < 8;
-
     const baseMeta = `${buffer.numberOfChannels === 2 ? 'Stereo' : 'Mono'} · ${formatTime(buffer.duration)}`;
     el.dropzone.classList.add('hidden');
     el.trackBar.classList.add('visible');
     el.btnChangeHeader.style.display = 'inline-flex';
     el.trackTitle.textContent = name;
-    el.trackMeta.textContent = baseMeta;
-    stemState.baseMeta = baseMeta;
+    el.trackMeta.textContent = `${baseMeta} · Ready`;
 
     el.waveformEmpty.classList.add('hidden');
     el.waveformDecoding.classList.add('hidden');
@@ -5288,14 +2328,10 @@
     el.btnSkipBack.disabled = false;
     el.btnSkipFwd.disabled = false;
     el.btnExport.disabled = false;
-    if (el.btnAbCompare) el.btnAbCompare.disabled = false;
 
     applyDSP(true);
     updatePlayUI();
     saveTabUiState(true);
-    if (!opts.skipSeparation) {
-      startNeuralStemSeparation(buffer, baseMeta);
-    }
   }
 
   async function handleFileUpload(file) {
@@ -5415,15 +2451,11 @@
   function renderLoop(timestamp) {
     requestAnimationFrame(renderLoop);
     const nowMs = timestamp || performance.now();
-    // Keep 60fps when actively playing; pace idle spectrum to ~20fps while WebGPU separates to prevent compositor contention
-    if (stemState.separating && !state.isPlaying && (nowMs - lastRenderDrawMs) < 48) {
-      return;
-    }
     lastRenderDrawMs = nowMs;
     const t = nowMs * 0.001;
 
     if (state.isPlaying && state.useFallback && fbSource && decodedBuffer) {
-      const elapsed = (audioCtx.currentTime - fbStartCtxTime) * state.speed;
+      const elapsed = (audioCtx.currentTime - fbStartCtxTime);
       const sec = (fbStartOffset + elapsed) % decodedBuffer.duration;
       state.currentSample = Math.floor(sec * decodedBuffer.sampleRate);
     }
@@ -5634,8 +2666,8 @@
 
     // --- C. Effective Time Readout (adjusted by speed) ---
     if (decodedBuffer) {
-      const curSec = (state.currentSample / decodedBuffer.sampleRate) / state.speed;
-      const totSec = decodedBuffer.duration / state.speed;
+      const curSec = (state.currentSample / decodedBuffer.sampleRate);
+      const totSec = decodedBuffer.duration;
       el.timeCurrent.textContent = formatTime(curSec);
       el.timeTotal.textContent = formatTime(totSec);
     }
@@ -5711,138 +2743,27 @@
     return new Blob([buf], { type: 'audio/wav' });
   }
 
-  function encodeWav24TPDF(left, right, sampleRate) {
-    const n = left.length;
-    const buf = new ArrayBuffer(44 + n * 6);
-    const view = new DataView(buf);
-    writeWavHeader(view, n, sampleRate, 24);
-    let off = 44;
-    for (let i = 0; i < n; i++) {
-      const dL = (Math.random() - Math.random()) / 8388608.0;
-      const dR = (Math.random() - Math.random()) / 8388608.0;
-      const sL = Math.max(-1, Math.min(1, left[i] + dL));
-      const sR = Math.max(-1, Math.min(1, right[i] + dR));
-      const qL = Math.max(-8388608, Math.min(8388607, sL < 0 ? Math.round(sL * 8388608) : Math.round(sL * 8388607)));
-      const qR = Math.max(-8388608, Math.min(8388607, sR < 0 ? Math.round(sR * 8388608) : Math.round(sR * 8388607)));
-      view.setUint8(off, qL & 0xff);
-      view.setUint8(off + 1, (qL >> 8) & 0xff);
-      view.setUint8(off + 2, (qL >> 16) & 0xff);
-      view.setUint8(off + 3, qR & 0xff);
-      view.setUint8(off + 4, (qR >> 8) & 0xff);
-      view.setUint8(off + 5, (qR >> 16) & 0xff);
-      off += 6;
-    }
-    return new Blob([buf], { type: 'audio/wav' });
-  }
 
-  let lameModulePromise = null;
-  async function loadLameEncoder() {
-    if (!lameModulePromise) {
-      lameModulePromise = import('https://cdn.jsdelivr.net/npm/@breezystack/lamejs@1.2.7/dist/lamejs.js')
-        .catch((err) => {
-          lameModulePromise = null;
-          throw err;
-        });
-    }
-    return await lameModulePromise;
-  }
-
-  async function encodeMp3320(left, right, sampleRate, onProgress) {
-    const lameMod = await loadLameEncoder();
-    const Mp3Encoder = lameMod.Mp3Encoder || (lameMod.default && lameMod.default.Mp3Encoder);
-    if (!Mp3Encoder) throw new Error('MP3 encoder unavailable');
-    const encoder = new Mp3Encoder(2, sampleRate, 320);
-    const n = left.length;
-    const frameSize = 1152;
-    const chunkL = new Int16Array(frameSize);
-    const chunkR = new Int16Array(frameSize);
-    const mp3Parts = [];
-    let frameCount = 0;
-
-    for (let i = 0; i < n; i += frameSize) {
-      const count = Math.min(frameSize, n - i);
-      for (let j = 0; j < count; j++) {
-        const sL = Math.max(-1, Math.min(1, left[i + j]));
-        const sR = Math.max(-1, Math.min(1, right[i + j]));
-        chunkL[j] = sL < 0 ? Math.round(sL * 32768) : Math.round(sL * 32767);
-        chunkR[j] = sR < 0 ? Math.round(sR * 32768) : Math.round(sR * 32767);
-      }
-      const enc = encoder.encodeBuffer(
-        count === frameSize ? chunkL : chunkL.subarray(0, count),
-        count === frameSize ? chunkR : chunkR.subarray(0, count)
-      );
-      if (enc && enc.length > 0) mp3Parts.push(new Uint8Array(enc));
-      frameCount++;
-      if (frameCount % 64 === 0) {
-        if (onProgress) onProgress(Math.min(99, 82 + Math.round((i / n) * 16)));
-        await new Promise((r) => setTimeout(r, 0));
-      }
-    }
-    const tail = encoder.flush();
-    if (tail && tail.length > 0) mp3Parts.push(new Uint8Array(tail));
-    return new Blob(mp3Parts, { type: 'audio/mpeg' });
-  }
-
-  async function renderProcessedBuffers(stemMode, targetLufsStr, onProgress) {
+  async function renderProcessedBuffers(onProgress) {
     const sr = decodedBuffer.sampleRate;
-    const rate = state.speed;
-    const effBass = computeEffectiveBassAmount(state.bass, state.volume, state.autoLoudness);
-    const beatGain = stemMode === 'vocal' ? 0.0 : stemPctToGain(state.beatIntensity);
-    const vocalGain = stemMode === 'beat' ? 0.0 : stemPctToGain(state.vocalIntensity);
-    const splitActive = state.reverbMode === 'split' && stemState.ready;
-    const mainReverbMix = splitActive
-      ? (stemMode === 'vocal' ? 0.0 : state.reverbBeat / 100.0)
-      : (state.reverb / 100.0);
-    const vocalReverbMix = splitActive ? (state.reverbVocal / 100.0) : 0.0;
-    const activeMixForTail = Math.max(mainReverbMix, vocalReverbMix);
+    const effBass = Math.max(0, Math.min(100, state.bass)) / 100.0;
+    const reverbMix = state.reverb / 100.0;
     const smoothAmt = state.hfSmooth / 100.0;
     const volGain = volumeToGain(state.volume);
     const subDriveGain = 1.25 * Math.pow(effBass, 0.88);
     const mudCutDb = -2.5 * effBass;
 
-    const tailSec = activeMixForTail > 0.001 ? 4.0 : 0.15;
-    const totalFrames = Math.ceil(((decodedBuffer.duration / rate) + tailSec) * sr);
+    const tailSec = reverbMix > 0.001 ? 4.0 : 0.15;
+    const totalFrames = Math.ceil((decodedBuffer.duration + tailSec) * sr);
 
     const srcL = decodedBuffer.getChannelData(0);
     const srcR = decodedBuffer.numberOfChannels > 1 ? decodedBuffer.getChannelData(1) : srcL;
 
-    const stretchBeat = new PhaseLockedStretchCore(sr);
-    stretchBeat.loadBuffers(srcL, srcR);
-    if (stemState.ready && stemState.beatL && stemState.vocalL) {
-      stretchBeat.loadStems(stemState.beatL, stemState.beatR, stemState.vocalL, stemState.vocalR, true);
-    }
-    stretchBeat.targetBeatGain = beatGain;
-    stretchBeat.beatGainSmooth = beatGain;
-    stretchBeat.targetVocalGain = splitActive ? 0.0 : vocalGain;
-    stretchBeat.vocalGainSmooth = splitActive ? 0.0 : vocalGain;
-    stretchBeat.speed = rate;
-    stretchBeat.pitchOn = state.pitchOn;
-    stretchBeat.pitchSemitones = state.pitchSemitones;
-    stretchBeat.loop = false;
-    stretchBeat.playing = true;
-    stretchBeat.fadeGain = 1.0;
-
-    let stretchVocal = null;
-    if (splitActive && vocalGain > 0.0001) {
-      stretchVocal = new PhaseLockedStretchCore(sr);
-      stretchVocal.loadBuffers(srcL, srcR);
-      stretchVocal.loadStems(stemState.beatL, stemState.beatR, stemState.vocalL, stemState.vocalR, true);
-      stretchVocal.targetBeatGain = 0.0;
-      stretchVocal.beatGainSmooth = 0.0;
-      stretchVocal.targetVocalGain = vocalGain;
-      stretchVocal.vocalGainSmooth = vocalGain;
-      stretchVocal.speed = rate;
-      stretchVocal.pitchOn = state.pitchOn;
-      stretchVocal.pitchSemitones = state.pitchSemitones;
-      stretchVocal.loop = false;
-      stretchVocal.playing = true;
-      stretchVocal.fadeGain = 1.0;
-    }
-
-    const condMain = new InputConditionerCore(sr);
-    condMain.declipMix = state.declipOn ? 1.0 : 0.0;
-    const condVocal = splitActive ? new InputConditionerCore(sr) : null;
-    if (condVocal) condVocal.declipMix = state.declipOn ? 1.0 : 0.0;
+    const player = new SimplePlayerCore(sr);
+    player.loadBuffers(srcL, srcR);
+    player.loop = false;
+    player.playing = true;
+    player.fadeGain = 1.0;
 
     const mainHpf = new BiquadDF2T('highpass', 24.0, 0.707, 0.0, sr);
     const mainMud = new BiquadDF2T('peaking', 260.0, 1.4, mudCutDb, sr);
@@ -5854,43 +2775,29 @@
     const subSynth = new VelvetSubSynthCore(sr);
     subSynth.amtSmooth = effBass;
     const subComp = new SoftKneeCompressorCore(sr, -24.0, 12.0, 4.0, 0.015, 0.08);
-    const subMono = new SubMonoMakerCore(sr);
-    subMono.mixSmooth = state.subMonoOn ? 1.0 : 0.0;
 
     const reverb = new Dattorro3DLoFiCore(sr);
-    reverb.setProfile(state.reverbProfile);
-    reverb.mixSmooth = mainReverbMix;
-    const vocalReverb = splitActive ? new Dattorro3DLoFiCore(sr) : null;
-    if (vocalReverb) {
-      vocalReverb.setProfile(state.reverbProfile);
-      vocalReverb.mixSmooth = vocalReverbMix;
-    }
+    reverb.setProfile('lofi');
+    reverb.mixSmooth = reverbMix;
 
     const hfSmooth = new HighFreqSmoothnessCore(sr);
     hfSmooth.amtSmooth = smoothAmt;
-    hfSmooth.revSmooth = activeMixForTail;
+    hfSmooth.revSmooth = reverbMix;
 
     const masterComp = new SoftKneeCompressorCore(sr, -1.5, 0.0, 20.0, 0.001, 0.05);
     const limiter = new LookaheadLimiterCore(sr, 0.985);
     limiter.volSmooth = 1.0;
 
-    // Exact deterministic lookahead alignment: InputConditioner (48) + Limiter (5ms)
-    const latencyPad = condMain.lookahead + limiter.lookahead;
+    const latencyPad = limiter.lookahead;
     const renderTotal = totalFrames + latencyPad;
     const outL = new Float32Array(totalFrames);
     const outR = new Float32Array(totalFrames);
 
     const blockSize = 1024;
     const mk = () => [new Float32Array(blockSize), new Float32Array(blockSize)];
-    const [stL, stR] = mk(), [cdL, cdR] = mk(), [stVL, stVR] = mk(), [cdVL, cdVR] = mk();
-    const [mnL, mnR] = mk(), [bsL, bsR] = mk(), [sbL, sbR] = mk(), [ssL, ssR] = mk();
-    const [scL, scR] = mk(), [smL, smR] = mk(), [rvL, rvR] = mk(), [rvVL, rvVR] = mk();
-    const [hfL, hfR] = mk(), [mcL, mcR] = mk(), [lmL, lmR] = mk();
-
-    const declipTarget = state.declipOn ? 1.0 : 0.0;
-    const subMonoTarget = state.subMonoOn ? 1.0 : 0.0;
-    const duckAmt = state.reverbDucking / 100.0;
-    const preMs = state.reverbPreDelay;
+    const [stL, stR] = mk(), [mnL, mnR] = mk(), [bsL, bsR] = mk();
+    const [sbL, sbR] = mk(), [ssL, ssR] = mk(), [scL, scR] = mk();
+    const [rvL, rvR] = mk(), [hfL, hfR] = mk(), [mcL, mcR] = mk(), [lmL, lmR] = mk();
 
     let processed = 0;
     let chunkCounter = 0;
@@ -5898,32 +2805,21 @@
     while (processed < renderTotal) {
       const count = Math.min(blockSize, renderTotal - processed);
       const sub = (a) => (count === blockSize ? a : a.subarray(0, count));
-      const sL = sub(stL), sR = sub(stR), dL = sub(cdL), dR = sub(cdR);
-      const sVL = sub(stVL), sVR = sub(stVR), dVL = sub(cdVL), dVR = sub(cdVR);
+      const dL = sub(stL), dR = sub(stR);
       const mL = sub(mnL), mR = sub(mnR), bL = sub(bsL), bR = sub(bsR);
       const pL = sub(sbL), pR = sub(sbR), yL = sub(ssL), yR = sub(ssR);
-      const cL = sub(scL), cR = sub(scR), mmL = sub(smL), mmR = sub(smR);
-      const rL = sub(rvL), rR = sub(rvR), rVL = sub(rvVL), rVR = sub(rvVR);
+      const cL = sub(scL), cR = sub(scR), rL = sub(rvL), rR = sub(rvR);
       const hL = sub(hfL), hR = sub(hfR), kL = sub(mcL), kR = sub(mcR), lL = sub(lmL), lR = sub(lmR);
 
-      stretchBeat.renderBlock(sL, sR);
-      condMain.processBlock(sL, sR, dL, dR, declipTarget);
+      player.renderBlock(dL, dR);
 
-      if (stretchVocal && condVocal) {
-        stretchVocal.renderBlock(sVL, sVR);
-        condVocal.processBlock(sVL, sVR, dVL, dVR, declipTarget);
-      } else {
-        dVL.fill(0); dVR.fill(0);
-      }
-
-      // Stage 2: Main + Velvet Sub + Side-Only Sub-Mono (only Beat/Combined; Vocal bypasses Bass in Split mode)
       for (let i = 0; i < count; i++) {
         mL[i] = mainMud.procL(mainHpf.procL(dL[i]));
         mR[i] = mainMud.procR(mainHpf.procR(dR[i]));
       }
       bassCore.processBlock(mL, mR, bL, bR, effBass);
 
-      if (effBass > 0.0005 && (beatGain > 0.0001 || !splitActive)) {
+      if (effBass > 0.0005) {
         for (let i = 0; i < count; i++) {
           pL[i] = subLp2.procL(subLp1.procL(dL[i]));
           pR[i] = subLp2.procR(subLp1.procR(dR[i]));
@@ -5935,26 +2831,10 @@
           bR[i] += cR[i] * subDriveGain;
         }
       }
-      subMono.processBlock(bL, bR, mmL, mmR, subMonoTarget);
 
-      // Stage 3: Hybrid Split / Combined Spatial Reverb
-      if (splitActive && vocalReverb) {
-        reverb.processBlock(mmL, mmR, rL, rR, mainReverbMix, duckAmt, preMs, stretchVocal ? dVL : null, stretchVocal ? dVR : null);
-        if (stretchVocal && vocalGain > 0.0001) {
-          vocalReverb.processBlock(dVL, dVR, rVL, rVR, vocalReverbMix, duckAmt, preMs, dVL, dVR);
-          for (let i = 0; i < count; i++) {
-            rL[i] += rVL[i];
-            rR[i] += rVR[i];
-          }
-        }
-      } else {
-        reverb.processBlock(mmL, mmR, rL, rR, mainReverbMix, duckAmt, preMs, null, null);
-      }
+      reverb.processBlock(bL, bR, rL, rR, reverbMix, 0.35, 26, null, null);
+      hfSmooth.processBlock(rL, rR, hL, hR, smoothAmt, reverbMix);
 
-      // Stage 4: Adaptive HF Smoothness
-      hfSmooth.processBlock(rL, rR, hL, hR, smoothAmt, activeMixForTail);
-
-      // Stage 5: Headroom Restore (*2.0) + Track Volume -> Soft Guard -> Comp -> 2x Limiter -> 0.95 Ceiling
       const gStage5 = volGain * 2.0;
       for (let i = 0; i < count; i++) {
         hL[i] = softBusGuardSample(hL[i] * gStage5);
@@ -5974,49 +2854,8 @@
       processed += count;
       chunkCounter++;
       if (chunkCounter % 16 === 0 && onProgress) {
-        onProgress(Math.min(70, Math.round((processed / renderTotal) * 70)));
+        onProgress(Math.min(92, Math.round((processed / renderTotal) * 92)));
         await new Promise((r) => setTimeout(r, 0));
-      }
-    }
-
-    // 2-Pass BS.1770-4 Integrated LUFS Normalization through 2x Oversampled True-Peak Limiter
-    if (targetLufsStr === '-14' || targetLufsStr === '-9') {
-      const targetLufs = parseFloat(targetLufsStr);
-      const tpCeiling = targetLufs <= -12 ? Math.pow(10, -1.0 / 20.0) : Math.pow(10, -0.5 / 20.0);
-      let curLufs = BS1770LoudnessCore.measureIntegratedLUFS(outL, outR, sr);
-      if (isFinite(curLufs) && curLufs > -65) {
-        for (let pass = 0; pass < 2; pass++) {
-          const deltaDb = Math.max(-24, Math.min(24, targetLufs - curLufs));
-          if (Math.abs(deltaDb) < 0.15) break;
-          const gain = Math.pow(10.0, deltaDb / 20.0);
-          const normLimiter = new LookaheadLimiterCore(sr, tpCeiling);
-          normLimiter.volSmooth = 1.0;
-          const pad = normLimiter.lookahead;
-          const nTotal = totalFrames + pad;
-          const tmpInL = new Float32Array(blockSize), tmpInR = new Float32Array(blockSize);
-          const tmpOutL = new Float32Array(blockSize), tmpOutR = new Float32Array(blockSize);
-          const normedL = new Float32Array(totalFrames), normedR = new Float32Array(totalFrames);
-          for (let pos = 0; pos < nTotal; pos += blockSize) {
-            const cnt = Math.min(blockSize, nTotal - pos);
-            for (let j = 0; j < cnt; j++) {
-              const idx = pos + j;
-              tmpInL[j] = idx < totalFrames ? outL[idx] * gain : 0;
-              tmpInR[j] = idx < totalFrames ? outR[idx] * gain : 0;
-            }
-            normLimiter.processBlock(tmpInL.subarray(0, cnt), tmpInR.subarray(0, cnt), tmpOutL.subarray(0, cnt), tmpOutR.subarray(0, cnt), 1.0, 1.0);
-            for (let j = 0; j < cnt; j++) {
-              const wIdx = (pos + j) - pad;
-              if (wIdx >= 0 && wIdx < totalFrames) {
-                normedL[wIdx] = tmpOutL[j];
-                normedR[wIdx] = tmpOutR[j];
-              }
-            }
-          }
-          outL.set(normedL);
-          outR.set(normedR);
-          curLufs = BS1770LoudnessCore.measureIntegratedLUFS(outL, outR, sr);
-          if (onProgress) onProgress(75 + pass * 5);
-        }
       }
     }
 
@@ -6042,62 +2881,28 @@
     if (el.btnExportOptions) el.btnExportOptions.setAttribute('aria-expanded', 'false');
     el.exportBtnLabel.textContent = 'Rendering...';
     el.exportProgress.classList.add('visible');
+    el.exportStatus.textContent = 'Rendering Studio Master...';
+    el.exportPct.textContent = '0%';
+    el.exportBar.style.width = '0%';
 
     try {
-      if (stemState.separating) {
-        el.exportStatus.textContent = 'Finishing AI Stem Separation before Export...';
-        await waitForStemSeparation();
-      }
+      const rendered = await renderProcessedBuffers((pct) => {
+        el.exportBar.style.width = `${pct}%`;
+        el.exportPct.textContent = `${pct}%`;
+      });
 
-      const fmt = state.exportFormat || 'wav16';
-      const stemSel = state.exportStem || 'master';
-      const lufsTarget = state.exportLufs || 'off';
-      const base = (state.trackName || 'track').replace(/\.[^/.]+$/, '').replace(/[^\w\- ]+/g, '');
-      const jobs = stemSel === 'all' ? ['master', 'vocal', 'beat'] : [stemSel];
+      el.exportStatus.textContent = 'Encoding 16-bit TPDF WAV...';
+      el.exportBar.style.width = '96%';
+      el.exportPct.textContent = '96%';
 
-      for (let j = 0; j < jobs.length; j++) {
-        const mode = jobs[j];
-        const tag = mode === 'master' ? 'Master' : (mode === 'vocal' ? 'Vocals' : 'Beat');
-        el.exportStatus.textContent = `Rendering ${tag}${lufsTarget !== 'off' ? ` (${lufsTarget} LUFS)` : ''}...`;
-
-        const rendered = await renderProcessedBuffers(mode, lufsTarget, (pct) => {
-          const scaled = Math.round(((j + pct / 100) / jobs.length) * 95);
-          el.exportBar.style.width = `${scaled}%`;
-          el.exportPct.textContent = `${scaled}%`;
-        });
-
-        let blob;
-        let ext = 'wav';
-        if (fmt === 'mp3') {
-          el.exportStatus.textContent = `Encoding ${tag} (320 kbps MP3)...`;
-          try {
-            blob = await encodeMp3320(rendered.left, rendered.right, rendered.sampleRate, (p) => {
-              el.exportBar.style.width = `${p}%`;
-              el.exportPct.textContent = `${p}%`;
-            });
-            ext = 'mp3';
-          } catch (mp3Err) {
-            console.warn('MP3 encoder fallback to 24-bit WAV:', mp3Err);
-            showToast('MP3 encoder offline/unavailable — falling back to 24-bit WAV.', true);
-            blob = encodeWav24TPDF(rendered.left, rendered.right, rendered.sampleRate);
-          }
-        } else if (fmt === 'wav24') {
-          el.exportStatus.textContent = `Encoding ${tag} (24-bit TPDF WAV)...`;
-          blob = encodeWav24TPDF(rendered.left, rendered.right, rendered.sampleRate);
-        } else {
-          el.exportStatus.textContent = `Encoding ${tag} (16-bit TPDF WAV)...`;
-          blob = encodeWav16TPDF(rendered.left, rendered.right, rendered.sampleRate);
-        }
-
-        const lufsTag = lufsTarget !== 'off' ? `_${lufsTarget}LUFS` : '';
-        triggerBlobDownload(blob, `${base}_InfiniteAudioLabs_${tag}${lufsTag}.${ext}`);
-        if (j + 1 < jobs.length) await new Promise((r) => setTimeout(r, 250));
-      }
+      const blob = encodeWav16TPDF(rendered.left, rendered.right, rendered.sampleRate);
+      const base = (state.trackName || 'track').replace(/\.[^/.]+$/, '').replace(/[^\w\- ]+/g, '') || 'track';
+      triggerBlobDownload(blob, `${base}_InfiniteAudioLabs_Master.wav`);
 
       el.exportBar.style.width = '100%';
       el.exportPct.textContent = '100%';
       el.exportStatus.textContent = 'Export Complete!';
-      showToast(`Exported ${jobs.length > 1 ? 'All Stems' : fmt.toUpperCase()}!`);
+      showToast('Exported 16-bit Studio WAV!');
       setTimeout(() => el.exportProgress.classList.remove('visible'), 2000);
     } catch (err) {
       console.error(err);
@@ -6105,113 +2910,30 @@
     } finally {
       isExporting = false;
       el.btnExport.disabled = !decodedBuffer;
-      updateExportButtonLabel();
+      el.exportBtnLabel.textContent = 'Export Studio WAV';
     }
   }
 
   // =========================================================================
   // 11. UI SYNC & EVENT LISTENERS
   // =========================================================================
-  function updateExportButtonLabel() {
-    if (!el.exportBtnLabel || isExporting) return;
-    const fmt = state.exportFormat === 'wav24' ? '24-bit WAV' : (state.exportFormat === 'mp3' ? '320k MP3' : 'Studio WAV');
-    const stemTag = state.exportStem === 'all' ? ' (Stems)' : '';
-    el.exportBtnLabel.textContent = `Export ${fmt}${stemTag}`;
-  }
-
   function updatePlayUI() {
     el.iconPlay.style.display = state.isPlaying ? 'none' : 'block';
     el.iconPause.style.display = state.isPlaying ? 'block' : 'none';
   }
 
   function syncUI() {
-    el.sliderSpeed.value = state.speed.toFixed(2);
-    el.sliderSpeed.style.setProperty('--val-p', ((state.speed - 0.50) / 1.50).toFixed(6));
-    el.valSpeed.textContent = `${state.speed.toFixed(2)}x`;
-    document.querySelectorAll('.speed-pill').forEach(btn => {
-      btn.classList.toggle('active', Math.abs(parseFloat(btn.dataset.speed) - state.speed) < 0.005);
-    });
-
-    const isSplit = state.reverbMode === 'split';
-    if (el.reverbCombinedWrap) el.reverbCombinedWrap.hidden = isSplit;
-    if (el.reverbSplitWrap) el.reverbSplitWrap.hidden = !isSplit;
-    if (el.reverbSplitNotice) el.reverbSplitNotice.hidden = !(isSplit && state.hasTrack && !stemState.ready);
-    document.querySelectorAll('.reverb-mode-pill').forEach(btn => {
-      btn.classList.toggle('active', btn.dataset.mode === state.reverbMode);
-    });
-    document.querySelectorAll('.reverb-profile-pill').forEach(btn => {
-      btn.classList.toggle('active', btn.dataset.profile === state.reverbProfile);
-    });
-
     el.sliderReverb.value = state.reverb;
     el.sliderReverb.style.setProperty('--val-p', (state.reverb / 100).toFixed(6));
-    el.valReverb.textContent = isSplit ? `V${state.reverbVocal}% · B${state.reverbBeat}%` : `${state.reverb}%`;
-
-    if (el.sliderReverbVocal && el.valReverbVocal) {
-      el.sliderReverbVocal.value = state.reverbVocal;
-      el.sliderReverbVocal.style.setProperty('--val-p', (state.reverbVocal / 100).toFixed(6));
-      el.valReverbVocal.textContent = `${state.reverbVocal}%`;
-    }
-    if (el.sliderReverbBeat && el.valReverbBeat) {
-      el.sliderReverbBeat.value = state.reverbBeat;
-      el.sliderReverbBeat.style.setProperty('--val-p', (state.reverbBeat / 100).toFixed(6));
-      el.valReverbBeat.textContent = `${state.reverbBeat}%`;
-    }
-    if (el.sliderPredelay && el.valPredelay) {
-      el.sliderPredelay.value = state.reverbPreDelay;
-      el.sliderPredelay.style.setProperty('--val-p', (state.reverbPreDelay / 80).toFixed(6));
-      el.valPredelay.textContent = `${state.reverbPreDelay} ms`;
-    }
-    if (el.sliderDucking && el.valDucking) {
-      el.sliderDucking.value = state.reverbDucking;
-      el.sliderDucking.style.setProperty('--val-p', (state.reverbDucking / 100).toFixed(6));
-      el.valDucking.textContent = `${state.reverbDucking}%`;
-    }
-
-    el.togglePitch.checked = state.pitchOn;
-    el.pitchWrap.classList.toggle('pitch-disabled', !state.pitchOn);
-    el.sliderPitch.value = state.pitchSemitones.toFixed(1);
-    el.sliderPitch.style.setProperty('--val-p', ((state.pitchSemitones + 12.0) / 24.0).toFixed(6));
-    el.valPitch.textContent = state.pitchOn
-      ? `${state.pitchSemitones >= 0 ? '+' : ''}${state.pitchSemitones.toFixed(1)} st`
-      : 'OFF';
-    el.valPitch.classList.toggle('is-on', state.pitchOn);
+    el.valReverb.textContent = `${state.reverb}%`;
 
     el.sliderBass.value = state.bass;
     el.sliderBass.style.setProperty('--val-p', (state.bass / 100).toFixed(6));
     el.valBass.textContent = `+${state.bass}%`;
 
-    if (el.toggleLoudness && el.valLoudness) {
-      el.toggleLoudness.checked = state.autoLoudness;
-      el.valLoudness.textContent = state.autoLoudness ? 'ON' : 'OFF';
-      el.valLoudness.classList.toggle('is-on', state.autoLoudness);
-    }
-    if (el.toggleSubMono && el.valSubMono) {
-      el.toggleSubMono.checked = state.subMonoOn;
-      el.valSubMono.textContent = state.subMonoOn ? 'ON' : 'OFF';
-      el.valSubMono.classList.toggle('is-on', state.subMonoOn);
-    }
-    if (el.toggleDeclip && el.valDeclip) {
-      el.toggleDeclip.checked = state.declipOn;
-      el.valDeclip.textContent = state.declipOn ? 'ON' : 'OFF';
-      el.valDeclip.classList.toggle('is-on', state.declipOn);
-    }
-
-    if (el.sliderBeat && el.valBeat) {
-      el.sliderBeat.value = state.beatIntensity;
-      el.sliderBeat.style.setProperty('--val-p', (state.beatIntensity / 200).toFixed(6));
-      el.valBeat.textContent = `${state.beatIntensity}%`;
-    }
-    if (el.sliderVocal && el.valVocal) {
-      el.sliderVocal.value = state.vocalIntensity;
-      el.sliderVocal.style.setProperty('--val-p', (state.vocalIntensity / 200).toFixed(6));
-      el.valVocal.textContent = `${state.vocalIntensity}%`;
-    }
-    if (el.sliderSmooth && el.valSmooth) {
-      el.sliderSmooth.value = state.hfSmooth;
-      el.sliderSmooth.style.setProperty('--val-p', (state.hfSmooth / 100).toFixed(6));
-      el.valSmooth.textContent = `${state.hfSmooth}%`;
-    }
+    el.sliderSmooth.value = state.hfSmooth;
+    el.sliderSmooth.style.setProperty('--val-p', (state.hfSmooth / 100).toFixed(6));
+    el.valSmooth.textContent = `${state.hfSmooth}%`;
 
     el.sliderVolume.value = state.volume;
     el.sliderVolume.style.setProperty('--val-p', (state.volume / 150).toFixed(6));
@@ -6219,25 +2941,6 @@
 
     el.btnLoop.textContent = `Loop: ${state.loop ? 'On' : 'Off'}`;
     el.btnLoop.classList.toggle('btn-active', state.loop);
-
-    if (el.btnAbCompare) {
-      el.btnAbCompare.textContent = state.abCompare ? 'A/B: Original (Matched)' : 'A/B: Processed';
-      el.btnAbCompare.classList.toggle('btn-active', state.abCompare);
-    }
-
-    document.querySelectorAll('.preset-pill').forEach(btn => {
-      btn.classList.toggle('active', btn.dataset.preset === state.activePreset);
-    });
-    document.querySelectorAll('.export-fmt-pill').forEach(btn => {
-      btn.classList.toggle('active', btn.dataset.format === state.exportFormat);
-    });
-    document.querySelectorAll('.export-stem-pill').forEach(btn => {
-      btn.classList.toggle('active', btn.dataset.stem === state.exportStem);
-    });
-    document.querySelectorAll('.export-lufs-pill').forEach(btn => {
-      btn.classList.toggle('active', btn.dataset.lufs === state.exportLufs);
-    });
-    updateExportButtonLabel();
 
     applyDSP();
     saveTabUiState(true);
@@ -6280,11 +2983,10 @@
   el.btnLoop.addEventListener('click', () => {
     state.loop = !state.loop;
     if (fbSource) fbSource.loop = state.loop;
-    if (fbBeatSource) fbBeatSource.loop = state.loop;
-    if (fbVocalSource) fbVocalSource.loop = state.loop;
     syncUI();
   });
   el.btnExport.addEventListener('click', exportStudioWav);
+
   if (el.btnExportOptions && el.exportOptionsPanel) {
     el.btnExportOptions.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -6299,25 +3001,6 @@
       }
     });
   }
-  document.querySelectorAll('.export-fmt-pill').forEach(btn => {
-    btn.addEventListener('click', () => { state.exportFormat = btn.dataset.format || 'wav16'; syncUI(); });
-  });
-  document.querySelectorAll('.export-stem-pill').forEach(btn => {
-    btn.addEventListener('click', () => { state.exportStem = btn.dataset.stem || 'master'; syncUI(); });
-  });
-  document.querySelectorAll('.export-lufs-pill').forEach(btn => {
-    btn.addEventListener('click', () => { state.exportLufs = btn.dataset.lufs || 'off'; syncUI(); });
-  });
-  if (el.btnAbCompare) {
-    el.btnAbCompare.addEventListener('click', () => {
-      if (!state.hasTrack) return;
-      state.abCompare = !state.abCompare;
-      syncUI();
-    });
-  }
-  document.querySelectorAll('.preset-pill').forEach(btn => {
-    btn.addEventListener('click', () => { applyPreset(btn.dataset.preset); });
-  });
 
   // Waveform Seeking (Click + Drag)
   function scrubFromClientX(clientX) {
@@ -6341,7 +3024,7 @@
     if (!decodedBuffer) return;
     const rect = el.waveCanvas.getBoundingClientRect();
     const x = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
-    el.hoverTime.textContent = formatTime((x / rect.width) * (decodedBuffer.duration / state.speed));
+    el.hoverTime.textContent = formatTime((x / rect.width) * decodedBuffer.duration);
     el.hoverTime.style.left = `${x}px`;
     el.hoverTime.style.display = 'block';
   });
@@ -6357,127 +3040,78 @@
   }, { passive: true });
   el.waveCanvas.addEventListener('touchend', () => { isScrubbing = false; });
 
-  // Studio Controls (any manual tweak clears active preset badge cleanly)
-  const onControlTweak = () => { clearActivePreset(); syncUI(); };
-  el.sliderSpeed.addEventListener('input', (e) => { state.speed = parseFloat(e.target.value); onControlTweak(); });
-  el.sliderSpeed.addEventListener('dblclick', () => { state.speed = 1.00; onControlTweak(); });
-  document.querySelectorAll('.speed-pill').forEach(btn => {
-    btn.addEventListener('click', () => { state.speed = parseFloat(btn.dataset.speed); onControlTweak(); });
-  });
-
-  el.sliderReverb.addEventListener('input', (e) => { state.reverb = parseInt(e.target.value, 10); onControlTweak(); });
-  el.sliderReverb.addEventListener('dblclick', () => { state.reverb = 0; onControlTweak(); });
-  document.querySelectorAll('.reverb-mode-pill').forEach(btn => {
-    btn.addEventListener('click', () => {
-      state.reverbMode = btn.dataset.mode === 'split' ? 'split' : 'combined';
-      onControlTweak();
-    });
-  });
-  document.querySelectorAll('.reverb-profile-pill').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const prof = btn.dataset.profile;
-      if (REVERB_PROFILE_DEFAULTS[prof] !== undefined) {
-        state.reverbProfile = prof;
-        state.reverbPreDelay = REVERB_PROFILE_DEFAULTS[prof];
-        onControlTweak();
-      }
-    });
-  });
-  if (el.sliderReverbVocal) {
-    el.sliderReverbVocal.addEventListener('input', (e) => { state.reverbVocal = parseInt(e.target.value, 10); onControlTweak(); });
-    el.sliderReverbVocal.addEventListener('dblclick', () => { state.reverbVocal = 0; onControlTweak(); });
-  }
-  if (el.sliderReverbBeat) {
-    el.sliderReverbBeat.addEventListener('input', (e) => { state.reverbBeat = parseInt(e.target.value, 10); onControlTweak(); });
-    el.sliderReverbBeat.addEventListener('dblclick', () => { state.reverbBeat = 0; onControlTweak(); });
-  }
-  if (el.sliderPredelay) {
-    el.sliderPredelay.addEventListener('input', (e) => { state.reverbPreDelay = parseInt(e.target.value, 10); onControlTweak(); });
-    el.sliderPredelay.addEventListener('dblclick', () => { state.reverbPreDelay = REVERB_PROFILE_DEFAULTS[state.reverbProfile] ?? 26; onControlTweak(); });
-  }
-  if (el.sliderDucking) {
-    el.sliderDucking.addEventListener('input', (e) => { state.reverbDucking = parseInt(e.target.value, 10); onControlTweak(); });
-    el.sliderDucking.addEventListener('dblclick', () => { state.reverbDucking = 35; onControlTweak(); });
-  }
-
-  el.togglePitch.addEventListener('change', (e) => { state.pitchOn = e.target.checked; onControlTweak(); });
-  el.sliderPitch.addEventListener('input', (e) => { state.pitchSemitones = parseFloat(e.target.value); onControlTweak(); });
-  el.sliderPitch.addEventListener('dblclick', () => { state.pitchSemitones = 0.0; onControlTweak(); });
-  el.btnPitchZero.addEventListener('click', () => { state.pitchSemitones = 0.0; onControlTweak(); });
+  // Working Studio Controls
+  el.sliderReverb.addEventListener('input', (e) => { state.reverb = parseInt(e.target.value, 10); syncUI(); });
+  el.sliderReverb.addEventListener('dblclick', () => { state.reverb = 0; syncUI(); });
 
   el.sliderBass.addEventListener('input', (e) => { setBassBoost(parseInt(e.target.value, 10)); });
   el.sliderBass.addEventListener('dblclick', () => { setBassBoost(0); });
 
-  if (el.toggleLoudness) {
-    el.toggleLoudness.addEventListener('change', (e) => { state.autoLoudness = e.target.checked; onControlTweak(); });
-  }
-  if (el.toggleSubMono) {
-    el.toggleSubMono.addEventListener('change', (e) => { state.subMonoOn = e.target.checked; onControlTweak(); });
-  }
-  if (el.toggleDeclip) {
-    el.toggleDeclip.addEventListener('change', (e) => { state.declipOn = e.target.checked; onControlTweak(); });
-  }
+  el.sliderSmooth.addEventListener('input', (e) => { state.hfSmooth = parseInt(e.target.value, 10); syncUI(); });
+  el.sliderSmooth.addEventListener('dblclick', () => { state.hfSmooth = 0; syncUI(); });
 
-  if (el.sliderBeat) {
-    el.sliderBeat.addEventListener('input', (e) => { state.beatIntensity = parseInt(e.target.value, 10); onControlTweak(); });
-    el.sliderBeat.addEventListener('dblclick', () => { state.beatIntensity = 100; onControlTweak(); });
-  }
-  if (el.btnBeatReset) {
-    el.btnBeatReset.addEventListener('click', () => { state.beatIntensity = 100; onControlTweak(); });
-  }
+  el.sliderVolume.addEventListener('input', (e) => { state.volume = parseInt(e.target.value, 10); syncUI(); });
+  el.sliderVolume.addEventListener('dblclick', () => { state.volume = 100; syncUI(); });
 
-  if (el.sliderVocal) {
-    el.sliderVocal.addEventListener('input', (e) => { state.vocalIntensity = parseInt(e.target.value, 10); onControlTweak(); });
-    el.sliderVocal.addEventListener('dblclick', () => { state.vocalIntensity = 100; onControlTweak(); });
-  }
-  if (el.btnVocalReset) {
-    el.btnVocalReset.addEventListener('click', () => { state.vocalIntensity = 100; onControlTweak(); });
-  }
-
-  if (el.sliderSmooth) {
-    el.sliderSmooth.addEventListener('input', (e) => { state.hfSmooth = parseInt(e.target.value, 10); onControlTweak(); });
-    el.sliderSmooth.addEventListener('dblclick', () => { state.hfSmooth = 0; onControlTweak(); });
-  }
-
-  el.sliderVolume.addEventListener('input', (e) => { state.volume = parseInt(e.target.value, 10); onControlTweak(); });
-  el.sliderVolume.addEventListener('dblclick', () => { state.volume = 100; onControlTweak(); });
-
-  // Clickable scale ticks snap directly to their exact value
-  document.querySelectorAll('.scale-tick').forEach(tick => {
+  // Clickable scale ticks on working sliders
+  document.querySelectorAll('.scale-tick[data-target]').forEach(tick => {
     tick.addEventListener('click', () => {
       const target = tick.dataset.target;
       const val = parseFloat(tick.dataset.value);
-      if (target === 'speed') state.speed = val;
-      else if (target === 'reverb') state.reverb = val;
-      else if (target === 'pitch') {
-        if (!state.pitchOn) return;
-        state.pitchSemitones = val;
-      }
+      if (target === 'reverb') state.reverb = val;
       else if (target === 'bass') { setBassBoost(val); return; }
-      else if (target === 'beat') state.beatIntensity = val;
-      else if (target === 'vocal') state.vocalIntensity = val;
       else if (target === 'smooth') state.hfSmooth = val;
       else if (target === 'volume') state.volume = val;
-      onControlTweak();
+      syncUI();
     });
   });
 
-  el.btnReset.addEventListener('click', () => {
+  function resetAllControls() {
     applyDefaultControls();
     syncUI();
     showToast('All controls reset.');
+  }
+
+  el.btnReset.addEventListener('click', resetAllControls);
+  if (el.btnPresetDefault) {
+    el.btnPresetDefault.addEventListener('click', resetAllControls);
+  }
+
+  // Pro Feature Lock Modal Interactions
+  document.addEventListener('click', (e) => {
+    const proEl = e.target.closest('[data-pro-feature]');
+    if (!proEl) return;
+    e.preventDefault();
+    e.stopPropagation();
+    openProModal(proEl.dataset.proFeature);
   });
 
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && el.proModal && !el.proModal.hidden) {
+      closeProModal();
+      return;
+    }
+    const proEl = document.activeElement?.closest?.('[data-pro-feature]');
+    if (proEl && (e.key === 'Enter' || e.key === ' ')) {
+      e.preventDefault();
+      openProModal(proEl.dataset.proFeature);
+    }
+  });
+
+  if (el.proModal) {
+    el.proModal.addEventListener('click', (e) => {
+      if (e.target === el.proModal) closeProModal();
+    });
+  }
+  if (el.proModalClose) el.proModalClose.addEventListener('click', closeProModal);
+  if (el.proModalDismiss) el.proModalDismiss.addEventListener('click', closeProModal);
+
   window.addEventListener('keydown', (e) => {
+    if (el.proModal && !el.proModal.hidden) return;
     if (['INPUT', 'BUTTON'].includes(document.activeElement.tagName)) return;
     if (e.code === 'Space') {
       e.preventDefault();
       if (state.hasTrack) el.btnPlay.click();
-    } else if (e.code === 'KeyB' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-      if (state.hasTrack && el.btnAbCompare) {
-        e.preventDefault();
-        el.btnAbCompare.click();
-      }
     }
   });
 
