@@ -1018,23 +1018,39 @@
         this.relCoef = Math.exp(-1.0 / Math.max(1.0, releaseSec * this.sr));
         this.envDb = -96.0;
         this.minGrDb = 0.0;
+        this.halfW = this.knee * 0.5;
+        this.slope = 1.0 - (1.0 / this.ratio);
+        this.gateDb = this.thresh - this.halfW - 1.0;
+        this.gateLin = Math.pow(10.0, (this.thresh - this.halfW - 6.0) / 20.0);
       }
 
       processBlock(inL, inR, outL, outR) {
         const len = outL.length;
         const T = this.thresh;
         const W = this.knee;
-        const halfW = W * 0.5;
-        const slope = 1.0 - (1.0 / this.ratio);
+        const halfW = this.halfW;
+        const slope = this.slope;
         const aC = this.atkCoef;
         const rC = this.relCoef;
+        const gateLin = this.gateLin;
+        const gateDb = this.gateDb;
         let minGr = 0.0;
 
         for (let i = 0; i < len; i++) {
           const xL = inL[i];
           const xR = inR[i];
-          const peak = Math.max(Math.abs(xL), Math.abs(xR), 1e-6);
-          const inDb = 20.0 * Math.log10(peak);
+          const axL = xL < 0 ? -xL : xL;
+          const axR = xR < 0 ? -xR : xR;
+          const peak = axL > axR ? axL : axR;
+
+          if (peak <= gateLin && this.envDb <= gateDb) {
+            this.envDb = rC * this.envDb + (1.0 - rC) * -96.0;
+            outL[i] = xL;
+            outR[i] = xR;
+            continue;
+          }
+
+          const inDb = 8.685889638065035 * Math.log(peak > 1e-6 ? peak : 1e-6);
 
           if (inDb > this.envDb) {
             this.envDb = aC * this.envDb + (1.0 - aC) * inDb;
@@ -1055,10 +1071,15 @@
             grDb = -slope * over;
           }
 
-          if (grDb < minGr) minGr = grDb;
-          const g = grDb < -0.001 ? Math.pow(10.0, grDb / 20.0) : 1.0;
-          outL[i] = xL * g;
-          outR[i] = xR * g;
+          if (grDb < -0.001) {
+            if (grDb < minGr) minGr = grDb;
+            const g = Math.exp(grDb * 0.11512925464970229);
+            outL[i] = xL * g;
+            outR[i] = xR * g;
+          } else {
+            outL[i] = xL;
+            outR[i] = xR;
+          }
         }
         this.minGrDb = minGr;
       }
@@ -1157,11 +1178,18 @@
           const sL = inL[i] * this.volSmooth;
           const sR = inR[i] * this.volSmooth;
 
-          const tpL = this.truePeak4x(this.hL0, this.hL1, this.hL2, sL);
-          const tpR = this.truePeak4x(this.hR0, this.hR1, this.hR2, sR);
+          const axL = sL < 0 ? -sL : sL;
+          const axR = sR < 0 ? -sR : sR;
+          const fastPk = axL > axR ? axL : axR;
+          const tpSkip = ceil * 0.72;
+          let curPeak = fastPk;
+          if (fastPk > tpSkip || Math.abs(this.hL2) > tpSkip || Math.abs(this.hR2) > tpSkip) {
+            const tpL = this.truePeak4x(this.hL0, this.hL1, this.hL2, sL);
+            const tpR = this.truePeak4x(this.hR0, this.hR1, this.hR2, sR);
+            curPeak = tpL > tpR ? tpL : tpR;
+          }
           this.hL0 = this.hL1; this.hL1 = this.hL2; this.hL2 = sL;
           this.hR0 = this.hR1; this.hR1 = this.hR2; this.hR2 = sR;
-          const curPeak = tpL > tpR ? tpL : tpR;
 
           const idxNow = this.sampleIdx++;
           while (this.dqHead !== this.dqTail) {
@@ -1189,44 +1217,54 @@
           const desiredGain = winPeak > ceil ? (ceil / winPeak) : 1.0;
           if (desiredGain < this.gain) {
             this.gain = atk * this.gain + (1.0 - atk) * desiredGain;
-          } else {
+          } else if (this.gain < 1.0) {
             this.gain = rel * this.gain + (1.0 - rel) * desiredGain;
             if (this.gain > 0.99999) this.gain = 1.0;
           }
 
-          // 2x Lagrange half-band midpoint interpolation (zero passband ripple)
-          const midL = 0.5625 * (d1L + d2L) - 0.0625 * (d0L + d3L);
-          const midR = 0.5625 * (d1R + d2R) - 0.0625 * (d0R + d3R);
-
           const dPeak = Math.max(Math.abs(d1L), Math.abs(d1R));
-          const midPeak = Math.max(Math.abs(midL), Math.abs(midR));
-          const appliedGain = (dPeak * this.gain > ceil) ? (ceil / dPeak) : this.gain;
-          const midGain = (midPeak * this.gain > ceil) ? (ceil / midPeak) : this.gain;
+          let oL, oR;
+          let appliedGain = this.gain;
 
-          const evenL = this.hardBrickwall(d1L * appliedGain, ceil);
-          const evenR = this.hardBrickwall(d1R * appliedGain, ceil);
-          const oddL = this.hardBrickwall(midL * midGain, ceil);
-          const oddR = this.hardBrickwall(midR * midGain, ceil);
-
-          // Anti-aliasing [0.25, 0.5, 0.25] decimator engaged smoothly during nonlinear limiting
-          const limitingActive = (appliedGain < 0.998 || midGain < 0.998 || dPeak * this.gain > ceil * 0.96 || midPeak * this.gain > ceil * 0.96);
-          if (limitingActive) {
-            this.osMix += this.osAtk * (1.0 - this.osMix);
+          if (winPeak <= ceil * 0.92 && this.gain >= 0.99999 && this.osMix <= 0.001 && dPeak <= ceil * 0.92) {
+            oL = d1L;
+            oR = d1R;
+            this.oddPrevL = 0.5 * (d1L + d2L);
+            this.oddPrevR = 0.5 * (d1R + d2R);
           } else {
-            this.osMix += this.osRel * (0.0 - this.osMix);
-          }
-          const decL = 0.25 * this.oddPrevL + 0.5 * evenL + 0.25 * oddL;
-          const decR = 0.25 * this.oddPrevR + 0.5 * evenR + 0.25 * oddR;
-          this.oddPrevL = oddL;
-          this.oddPrevR = oddR;
+            // 2x Lagrange half-band midpoint interpolation (zero passband ripple)
+            const midL = 0.5625 * (d1L + d2L) - 0.0625 * (d0L + d3L);
+            const midR = 0.5625 * (d1R + d2R) - 0.0625 * (d0R + d3R);
+            const midPeak = Math.max(Math.abs(midL), Math.abs(midR));
+            appliedGain = (dPeak * this.gain > ceil) ? (ceil / dPeak) : this.gain;
+            const midGain = (midPeak * this.gain > ceil) ? (ceil / midPeak) : this.gain;
 
-          const oL = this.osMix > 0.001 ? (evenL + (decL - evenL) * this.osMix) : evenL;
-          const oR = this.osMix > 0.001 ? (evenR + (decR - evenR) * this.osMix) : evenR;
+            const evenL = this.hardBrickwall(d1L * appliedGain, ceil);
+            const evenR = this.hardBrickwall(d1R * appliedGain, ceil);
+            const oddL = this.hardBrickwall(midL * midGain, ceil);
+            const oddR = this.hardBrickwall(midR * midGain, ceil);
+
+            // Anti-aliasing [0.25, 0.5, 0.25] decimator engaged smoothly during nonlinear limiting
+            const limitingActive = (appliedGain < 0.998 || midGain < 0.998 || dPeak * this.gain > ceil * 0.96 || midPeak * this.gain > ceil * 0.96);
+            if (limitingActive) {
+              this.osMix += this.osAtk * (1.0 - this.osMix);
+            } else {
+              this.osMix += this.osRel * (0.0 - this.osMix);
+            }
+            const decL = 0.25 * this.oddPrevL + 0.5 * evenL + 0.25 * oddL;
+            const decR = 0.25 * this.oddPrevR + 0.5 * evenR + 0.25 * oddR;
+            this.oddPrevL = oddL;
+            this.oddPrevR = oddR;
+
+            oL = this.osMix > 0.001 ? (evenL + (decL - evenL) * this.osMix) : evenL;
+            oR = this.osMix > 0.001 ? (evenR + (decR - evenR) * this.osMix) : evenR;
+          }
+
           outL[i] = oL;
           outR[i] = oR;
 
-          const aL = Math.abs(oL * postScale);
-          const aR = Math.abs(oR * postScale);
+          const aL = (oL < 0 ? -oL : oL) * postScale;
+          const aR = (oR < 0 ? -oR : oR) * postScale;
           if (aL > this.peakL) this.peakL = aL;
           if (aR > this.peakR) this.peakR = aR;
           if (appliedGain < this.minGain) this.minGain = appliedGain;
@@ -1298,21 +1336,15 @@
         this.volSmooth = 1.0;
         this.paramCoef = 1.0 - Math.exp(-128.0 / (0.030 * sr));
 
-        const n = 256;
-        this.dL = new Float32Array(n); this.dR = new Float32Array(n);
-        this.mL = new Float32Array(n); this.mR = new Float32Array(n);
-        this.bL = new Float32Array(n); this.bR = new Float32Array(n);
-        this.pL = new Float32Array(n); this.pR = new Float32Array(n);
-        this.yL = new Float32Array(n); this.yR = new Float32Array(n);
-        this.cL = new Float32Array(n); this.cR = new Float32Array(n);
-        this.rL = new Float32Array(n); this.rR = new Float32Array(n);
-        this.hL = new Float32Array(n); this.hR = new Float32Array(n);
-        this.kL = new Float32Array(n); this.kR = new Float32Array(n);
+        this.allocScratch(128);
 
-        this.reportInterval = Math.max(256, Math.round(sr / 30));
+        this.reportInterval = Math.max(256, Math.round(sr / 15));
         this.reportCount = 0;
-        this.meterInterval = Math.max(256, Math.round(sr / 24));
+        this.meterInterval = Math.max(256, Math.round(sr / 18));
         this.meterCount = 0;
+        this.posMsg = { type: 'pos', pos: 0 };
+        this.endedMsg = { type: 'ended' };
+        this.meterMsg = { type: 'meter', peakL: 0, peakR: 0, grDb: 0, shortTermLufs: -Infinity };
 
         this.port.onmessage = (e) => {
           const d = e.data;
@@ -1333,21 +1365,34 @@
         };
       }
 
+      allocScratch(n) {
+        this.bufLen = n;
+        this.dL = new Float32Array(n); this.dR = new Float32Array(n);
+        this.mL = new Float32Array(n); this.mR = new Float32Array(n);
+        this.bL = new Float32Array(n); this.bR = new Float32Array(n);
+        this.pL = new Float32Array(n); this.pR = new Float32Array(n);
+        this.yL = new Float32Array(n); this.yR = new Float32Array(n);
+        this.cL = new Float32Array(n); this.cR = new Float32Array(n);
+        this.rL = new Float32Array(n); this.rR = new Float32Array(n);
+        this.hL = new Float32Array(n); this.hR = new Float32Array(n);
+        this.kL = new Float32Array(n); this.kR = new Float32Array(n);
+      }
+
       process(inputs, outputs, parameters) {
         const out = outputs[0];
         if (!out || out.length < 2) return true;
         const len = out[0].length;
-        const sub = (a) => (len <= a.length ? a.subarray(0, len) : new Float32Array(len));
+        if (len !== this.bufLen) this.allocScratch(len);
 
-        const dL = sub(this.dL), dR = sub(this.dR);
-        const mL = sub(this.mL), mR = sub(this.mR);
-        const bL = sub(this.bL), bR = sub(this.bR);
-        const pL = sub(this.pL), pR = sub(this.pR);
-        const yL = sub(this.yL), yR = sub(this.yR);
-        const cL = sub(this.cL), cR = sub(this.cR);
-        const rL = sub(this.rL), rR = sub(this.rR);
-        const hL = sub(this.hL), hR = sub(this.hR);
-        const kL = sub(this.kL), kR = sub(this.kR);
+        const dL = this.dL, dR = this.dR;
+        const mL = this.mL, mR = this.mR;
+        const bL = this.bL, bR = this.bR;
+        const pL = this.pL, pR = this.pR;
+        const yL = this.yL, yR = this.yR;
+        const cL = this.cL, cR = this.cR;
+        const rL = this.rL, rR = this.rR;
+        const hL = this.hL, hR = this.hR;
+        const kL = this.kL, kR = this.kR;
 
         const ended = this.player.renderBlock(dL, dR);
 
@@ -1409,23 +1454,22 @@
 
         this.reportCount += len;
         if (ended) {
-          this.port.postMessage({ type: 'ended' });
+          this.port.postMessage(this.endedMsg);
         } else if (this.reportCount >= this.reportInterval) {
           this.reportCount = 0;
-          this.port.postMessage({ type: 'pos', pos: this.player.readPos });
+          this.posMsg.pos = this.player.readPos;
+          this.port.postMessage(this.posMsg);
         }
 
         this.meterCount += len;
         if (this.meterCount >= this.meterInterval) {
           this.meterCount = 0;
-          const limGrDb = this.limiter.minGain < 0.999 ? 20.0 * Math.log10(this.limiter.minGain) : 0.0;
-          this.port.postMessage({
-            type: 'meter',
-            peakL: this.limiter.peakL,
-            peakR: this.limiter.peakR,
-            grDb: this.masterComp.minGrDb + limGrDb,
-            shortTermLufs: this.procLufs.shortTermLufs
-          });
+          const limGrDb = this.limiter.minGain < 0.999 ? 8.685889638065035 * Math.log(this.limiter.minGain) : 0.0;
+          this.meterMsg.peakL = this.limiter.peakL;
+          this.meterMsg.peakR = this.limiter.peakR;
+          this.meterMsg.grDb = this.masterComp.minGrDb + limGrDb;
+          this.meterMsg.shortTermLufs = this.procLufs.shortTermLufs;
+          this.port.postMessage(this.meterMsg);
           this.limiter.peakL = 0;
           this.limiter.peakR = 0;
           this.limiter.minGain = 1.0;
@@ -1788,7 +1832,7 @@
 
   function saveTabUiState(force = true) {
     const now = performance.now();
-    if (!force && (now - lastUiSaveAt) < 900) return;
+    if (!force && (now - lastUiSaveAt) < 3000) return;
     lastUiSaveAt = now;
     try {
       if (!activeTabSessionId && !state.hasTrack) return;
@@ -2476,12 +2520,14 @@
       waveCtx.fillRect(playX - 1, 0, 2, wh);
     }
 
-    // --- C. Effective Time Readout (adjusted by speed) ---
+    // --- C. Effective Time Readout ---
     if (decodedBuffer) {
       const curSec = (state.currentSample / decodedBuffer.sampleRate);
       const totSec = decodedBuffer.duration;
-      el.timeCurrent.textContent = formatTime(curSec);
-      el.timeTotal.textContent = formatTime(totSec);
+      const curTxt = formatTime(curSec);
+      const totTxt = formatTime(totSec);
+      if (el.timeCurrent.textContent !== curTxt) el.timeCurrent.textContent = curTxt;
+      if (el.timeTotal.textContent !== totTxt) el.timeTotal.textContent = totTxt;
     }
 
     // --- D. Stereo Peak, LUFS & Combined Master GR Meter (Compositor Transform Only) ---
@@ -2496,19 +2542,22 @@
 
       const maxP = Math.max(pL, pR);
       const db = maxP > 0.00001 ? 20 * Math.log10(maxP) : -Infinity;
-      el.meterDb.textContent = isFinite(db) ? `${db.toFixed(1)} dBFS` : '-∞ dBFS';
-      el.meterGr.textContent = `GR ${totalGr.toFixed(1)} dB`;
+      const dbTxt = isFinite(db) ? `${db.toFixed(1)} dBFS` : '-∞ dBFS';
+      const grTxt = `GR ${totalGr.toFixed(1)} dB`;
+      if (el.meterDb.textContent !== dbTxt) el.meterDb.textContent = dbTxt;
+      if (el.meterGr.textContent !== grTxt) el.meterGr.textContent = grTxt;
       if (el.meterLufs) {
         const lufs = liveMeter.shortTermLufs;
-        el.meterLufs.textContent = isFinite(lufs) ? `${lufs.toFixed(1)} LUFS` : '-∞ LUFS';
+        const lufsTxt = isFinite(lufs) ? `${lufs.toFixed(1)} LUFS` : '-∞ LUFS';
+        if (el.meterLufs.textContent !== lufsTxt) el.meterLufs.textContent = lufsTxt;
       }
     } else {
       el.meterL.style.transform = 'scaleX(0)';
       el.meterR.style.transform = 'scaleX(0)';
       el.meterGrBar.style.transform = 'scaleX(0)';
-      el.meterDb.textContent = '-∞ dBFS';
-      el.meterGr.textContent = 'GR 0.0 dB';
-      if (el.meterLufs) el.meterLufs.textContent = '-∞ LUFS';
+      if (el.meterDb.textContent !== '-∞ dBFS') el.meterDb.textContent = '-∞ dBFS';
+      if (el.meterGr.textContent !== 'GR 0.0 dB') el.meterGr.textContent = 'GR 0.0 dB';
+      if (el.meterLufs && el.meterLufs.textContent !== '-∞ LUFS') el.meterLufs.textContent = '-∞ LUFS';
     }
   }
 
