@@ -365,7 +365,6 @@
 
   // --- Engine 3A: Preserved Airy Parallel LR4 112 Hz Studio Bass Add-On (Main Path Companion) ---
   const AIRY_BASS_CORE_SRC = `
-    ${BIQUAD_DF2T_SRC}
     class AiryBassAddonCore {
       constructor(sampleRate) {
         this.sr = sampleRate || 48000;
@@ -458,7 +457,6 @@
 
   // --- Engine 3B: Velvet Sub-Harmonic Frequency-Tracking Synthesizer (45-90 Hz -> 25-45 Hz Sine) ---
   const VELVET_SUB_SYNTH_CORE_SRC = `
-    ${BIQUAD_DF2T_SRC}
     class VelvetSubSynthCore {
       constructor(sampleRate) {
         this.sr = sampleRate || 48000;
@@ -577,7 +575,6 @@
 
   // --- Engine 4: Flagship Hybrid Spatial Reverb (4 Profiles, Pre-Delay, Wet Mud Cut, Sidechain Ducking) ---
   const DATTORRO_CORE_SRC = `
-    ${BIQUAD_DF2T_SRC}
     const REVERB_PROFILES = {
       plate: { bwMin: 5200, bwMax: 6800, decayBase: 0.56, decaySpan: 0.28, dampBase: 0.14, dampSpan: 0.18, widthBase: 1.10, widthSpan: 0.35, erMix: 0.35, defaultPreMs: 18 },
       hall:  { bwMin: 3600, bwMax: 5200, decayBase: 0.66, decaySpan: 0.27, dampBase: 0.20, dampSpan: 0.26, widthBase: 1.25, widthSpan: 0.50, erMix: 0.62, defaultPreMs: 35 },
@@ -846,7 +843,6 @@
 
   // --- Engine 5: Calibrated 3-Band Adaptive High-Frequency Smoothness & De-Harshing ---
   const HF_SMOOTHNESS_CORE_SRC = `
-    ${BIQUAD_DF2T_SRC}
     class HighFreqSmoothnessCore {
       constructor(sampleRate) {
         this.sr = sampleRate || 48000;
@@ -1275,10 +1271,10 @@
   // Instantiate the exact same DSP cores on main thread for Offline Mastering Export
   const BiquadDF2T = new Function(`${BIQUAD_DF2T_SRC}; return BiquadDF2T;`)();
   const SimplePlayerCore = new Function(`${SIMPLE_PLAYER_CORE_SRC}; return SimplePlayerCore;`)();
-  const AiryBassAddonCore = new Function(`${AIRY_BASS_CORE_SRC}; return AiryBassAddonCore;`)();
-  const VelvetSubSynthCore = new Function(`${VELVET_SUB_SYNTH_CORE_SRC}; return VelvetSubSynthCore;`)();
-  const Dattorro3DLoFiCore = new Function(`${DATTORRO_CORE_SRC}; return Dattorro3DLoFiCore;`)();
-  const HighFreqSmoothnessCore = new Function(`${HF_SMOOTHNESS_CORE_SRC}; return HighFreqSmoothnessCore;`)();
+  const AiryBassAddonCore = new Function('BiquadDF2T', `${AIRY_BASS_CORE_SRC}; return AiryBassAddonCore;`)(BiquadDF2T);
+  const VelvetSubSynthCore = new Function('BiquadDF2T', `${VELVET_SUB_SYNTH_CORE_SRC}; return VelvetSubSynthCore;`)(BiquadDF2T);
+  const Dattorro3DLoFiCore = new Function('BiquadDF2T', `${DATTORRO_CORE_SRC}; return Dattorro3DLoFiCore;`)(BiquadDF2T);
+  const HighFreqSmoothnessCore = new Function('BiquadDF2T', `${HF_SMOOTHNESS_CORE_SRC}; return HighFreqSmoothnessCore;`)(BiquadDF2T);
   const SoftKneeCompressorCore = new Function(`${SOFT_KNEE_COMP_CORE_SRC}; return SoftKneeCompressorCore;`)();
   const LookaheadLimiterCore = new Function(`${LIMITER_CORE_SRC}; return LookaheadLimiterCore;`)();
   const BS1770LoudnessCore = new Function(`${BS1770_CORE_SRC}; return BS1770LoudnessCore;`)();
@@ -1288,6 +1284,7 @@
   // 2. UNIFIED SINGLE-THREAD AUDIOWORKLET EFFECT PIPELINE (NATIVE PLAYBACK)
   // =========================================================================
   const STUDIO_DSP_WORKLET_URL = URL.createObjectURL(new Blob([`
+    ${BIQUAD_DF2T_SRC}
     ${AIRY_BASS_CORE_SRC}
     ${VELVET_SUB_SYNTH_CORE_SRC}
     ${DATTORRO_CORE_SRC}
