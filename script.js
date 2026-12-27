@@ -369,25 +369,18 @@
         this.hp2 = new BiquadDF2T('highpass', 112.0, Q_BUTT, 0, this.sr);
 
         this.subCleaner = new BiquadDF2T('highpass', 26.0, Q_BUTT, 0, this.sr);
-        this.airySubBell = new BiquadDF2T('peaking', 48.0, 0.75, 4.5, this.sr);
-        this.kickWeightBell = new BiquadDF2T('peaking', 78.0, 0.90, 2.2, this.sr);
+        this.airySubBell = new BiquadDF2T('peaking', 50.0, 0.72, 3.5, this.sr);
+        this.kickWeightBell = new BiquadDF2T('peaking', 82.0, 0.85, 1.8, this.sr);
         this.sealLpf = new BiquadDF2T('lowpass', 118.0, Q_BUTT, 0, this.sr);
 
-        this.bloomAtk = 1.0 - Math.exp(-1.0 / (0.006 * this.sr));
-        this.bloomRel = 1.0 - Math.exp(-1.0 / (0.095 * this.sr));
+        this.bloomAtk = 1.0 - Math.exp(-1.0 / (0.008 * this.sr));
+        this.bloomRel = 1.0 - Math.exp(-1.0 / (0.110 * this.sr));
         this.bloomSlow = 1.0 - Math.exp(-1.0 / (0.350 * this.sr));
         this.envFast = 0.0;
         this.envAvg = 0.0;
 
-        this.subIsoHp = new BiquadDF2T('highpass', 32.0, Q_BUTT, 0, this.sr);
-        this.subIsoLp = new BiquadDF2T('lowpass', 75.0, Q_BUTT, 0, this.sr);
-        this.harmLpf = new BiquadDF2T('lowpass', 145.0, Q_BUTT, 0, this.sr);
-        this.harmDcCoef = Math.exp(-2.0 * Math.PI * 24.0 / this.sr);
-        this.harmDcXL = 0; this.harmDcYL = 0;
-        this.harmDcXR = 0; this.harmDcYR = 0;
-
-        this.guardAtk = 1.0 - Math.exp(-1.0 / (0.003 * this.sr));
-        this.guardRel = 1.0 - Math.exp(-1.0 / (0.075 * this.sr));
+        this.guardAtk = 1.0 - Math.exp(-1.0 / (0.004 * this.sr));
+        this.guardRel = 1.0 - Math.exp(-1.0 / (0.090 * this.sr));
         this.guardEnv = 0.0;
 
         this.amtSmooth = 0.0;
@@ -404,11 +397,9 @@
         const airySubBell = this.airySubBell;
         const kickWeightBell = this.kickWeightBell;
         const sealLpf = this.sealLpf;
-        const subIsoHp = this.subIsoHp, subIsoLp = this.subIsoLp, harmLpf = this.harmLpf;
 
         const bAtk = this.bloomAtk, bRel = this.bloomRel, bSlow = this.bloomSlow;
         const gAtk = this.guardAtk, gRel = this.guardRel;
-        const dcC = this.harmDcCoef;
         const aCoef = this.amtCoef;
 
         for (let i = 0; i < len; i++) {
@@ -439,31 +430,20 @@
           const beatMag = 0.5 * (Math.abs(lowL) + Math.abs(lowR));
           this.envFast += (beatMag > this.envFast ? bAtk : bRel) * (beatMag - this.envFast);
           this.envAvg += bSlow * (beatMag - this.envAvg);
-          const transientRatio = Math.max(0.0, Math.min(1.0, (this.envFast - this.envAvg) * 3.5));
-          const bloomFactor = 1.0 + 0.25 * transientRatio;
+          const transientRatio = Math.max(0.0, Math.min(1.0, (this.envFast - this.envAvg) * 3.0));
+          const bloomFactor = 1.0 + 0.14 * transientRatio;
 
-          const sL = subIsoLp.procL(subIsoHp.procL(lowL));
-          const sR = subIsoLp.procR(subIsoHp.procR(lowR));
-          const sqL = sL * sL * 1.4;
-          const sqR = sR * sR * 1.4;
-          const hDcL = sqL - this.harmDcXL + dcC * this.harmDcYL;
-          this.harmDcXL = sqL; this.harmDcYL = hDcL;
-          const hDcR = sqR - this.harmDcXR + dcC * this.harmDcYR;
-          this.harmDcXR = sqR; this.harmDcYR = hDcR;
-          const warmL = harmLpf.procL(hDcL);
-          const warmR = harmLpf.procR(hDcR);
-
-          // Scaled tastefully so Airy transient bloom integrates seamlessly with the parallel Velvet Sub-Octave chain
-          const drive = 0.82 * Math.pow(amt, 0.85) * bloomFactor;
-          const addL = (aL + warmL * (0.11 * amt)) * drive;
-          const addR = (aR + warmR * (0.11 * amt)) * drive;
+          // Pure, linear studio bass lift without square-wave harmonic buzz
+          const drive = 0.62 * Math.pow(amt, 0.90) * bloomFactor;
+          const addL = aL * drive;
+          const addR = aR * drive;
 
           const addPeak = Math.max(Math.abs(addL), Math.abs(addR));
           this.guardEnv += (addPeak > this.guardEnv ? gAtk : gRel) * (addPeak - this.guardEnv);
           let guardGain = 1.0;
-          if (this.guardEnv > 0.55) {
-            const over = this.guardEnv - 0.55;
-            const targetPeak = 0.55 + (over / (1.0 + over * 2.4));
+          if (this.guardEnv > 0.42) {
+            const over = this.guardEnv - 0.42;
+            const targetPeak = 0.42 + (over / (1.0 + over * 2.6));
             guardGain = targetPeak / this.guardEnv;
           }
 
@@ -585,11 +565,12 @@
           const rawSub = Math.sin(this.phase) * this.fundEnv * 1.35 * this.confidence;
           const cleanSub = subLp.procL(subHp.procL(rawSub));
 
-          // Subtle blend underneath original bass: -12 dB (0.251) up to -6 dB (0.501) relative to sub signal
-          const subOctaveBlend = amt > 0.001 ? (0.251 + 0.250 * amt) * Math.min(1.0, amt * 3.0) : 0.0;
+          // Output only pure 25-45 Hz sub-octave sine (no duplicate <95 Hz passband)
+          const subOctaveGain = amt > 0.001 ? 0.42 * Math.pow(amt, 0.92) * Math.min(1.0, amt * 3.0) : 0.0;
+          const subOut = cleanSub * subOctaveGain;
 
-          outL[i] = xL + cleanSub * subOctaveBlend;
-          outR[i] = xR + cleanSub * subOctaveBlend;
+          outL[i] = subOut;
+          outR[i] = subOut;
         }
       }
     }
@@ -1295,15 +1276,15 @@
         const sr = sampleRate;
         this.sr = sr;
         this.player = new SimplePlayerCore(sr);
-        this.mainHpf = new BiquadDF2T('highpass', 24.0, 0.707, 0.0, sr);
-        this.mainMud = new BiquadDF2T('peaking', 260.0, 1.4, 0.0, sr);
+        this.mainHpf = new BiquadDF2T('highpass', 26.0, 0.707, 0.0, sr);
+        this.mainMud = new BiquadDF2T('peaking', 230.0, 1.1, 0.0, sr);
         this.lastMudDb = 0.0;
         this.bassCore = new AiryBassAddonCore(sr);
 
         this.subLp1 = new BiquadDF2T('lowpass', 95.0, 0.707, 0.0, sr);
         this.subLp2 = new BiquadDF2T('lowpass', 95.0, 0.707, 0.0, sr);
         this.subSynth = new VelvetSubSynthCore(sr);
-        this.subComp = new SoftKneeCompressorCore(sr, -24.0, 12.0, 4.0, 0.015, 0.08);
+        this.subComp = new SoftKneeCompressorCore(sr, -22.0, 10.0, 3.0, 0.015, 0.10);
 
         this.reverb = new Dattorro3DLoFiCore(sr);
         this.reverb.setProfile('lofi');
@@ -1383,10 +1364,10 @@
           bL.set(dL);
           bR.set(dR);
         } else {
-          const mudDb = -2.5 * effBass;
+          const mudDb = -3.0 * effBass;
           if (Math.abs(mudDb - this.lastMudDb) > 0.02) {
             this.lastMudDb = mudDb;
-            this.mainMud.setCoeffs('peaking', 260.0, 1.4, mudDb, this.sr);
+            this.mainMud.setCoeffs('peaking', 230.0, 1.1, mudDb, this.sr);
           }
           const xoBlend = effBass < 0.05 ? (effBass / 0.05) : 1.0;
           for (let i = 0; i < len; i++) {
@@ -1397,16 +1378,17 @@
           }
           this.bassCore.processBlock(mL, mR, bL, bR, effBass);
 
-          const subDriveGain = 1.25 * Math.pow(effBass, 0.88);
+          const subDriveGain = 0.75 * Math.pow(effBass, 0.90);
           for (let i = 0; i < len; i++) {
             pL[i] = this.subLp2.procL(this.subLp1.procL(dL[i]));
             pR[i] = this.subLp2.procR(this.subLp1.procR(dR[i]));
           }
           this.subSynth.processBlock(pL, pR, yL, yR, effBass);
           this.subComp.processBlock(yL, yR, cL, cR);
+          const bassTrim = 1.0 - 0.15 * effBass;
           for (let i = 0; i < len; i++) {
-            bL[i] += cL[i] * subDriveGain;
-            bR[i] += cR[i] * subDriveGain;
+            bL[i] = (bL[i] + cL[i] * subDriveGain) * bassTrim;
+            bR[i] = (bR[i] + cR[i] * subDriveGain) * bassTrim;
           }
         }
 
@@ -2578,8 +2560,9 @@
     const reverbMix = state.reverb / 100.0;
     const smoothAmt = state.hfSmooth / 100.0;
     const volGain = volumeToGain(state.volume);
-    const subDriveGain = 1.25 * Math.pow(effBass, 0.88);
-    const mudCutDb = -2.5 * effBass;
+    const subDriveGain = 0.75 * Math.pow(effBass, 0.90);
+    const bassTrim = 1.0 - 0.15 * effBass;
+    const mudCutDb = -3.0 * effBass;
 
     const tailSec = reverbMix > 0.001 ? 4.0 : 0.15;
     const totalFrames = Math.ceil((decodedBuffer.duration + tailSec) * sr);
@@ -2593,8 +2576,8 @@
     player.playing = true;
     player.fadeGain = 1.0;
 
-    const mainHpf = new BiquadDF2T('highpass', 24.0, 0.707, 0.0, sr);
-    const mainMud = new BiquadDF2T('peaking', 260.0, 1.4, mudCutDb, sr);
+    const mainHpf = new BiquadDF2T('highpass', 26.0, 0.707, 0.0, sr);
+    const mainMud = new BiquadDF2T('peaking', 230.0, 1.1, mudCutDb, sr);
     const bassCore = new AiryBassAddonCore(sr);
     bassCore.amtSmooth = effBass;
 
@@ -2602,7 +2585,7 @@
     const subLp2 = new BiquadDF2T('lowpass', 95.0, 0.707, 0.0, sr);
     const subSynth = new VelvetSubSynthCore(sr);
     subSynth.amtSmooth = effBass;
-    const subComp = new SoftKneeCompressorCore(sr, -24.0, 12.0, 4.0, 0.015, 0.08);
+    const subComp = new SoftKneeCompressorCore(sr, -22.0, 10.0, 3.0, 0.015, 0.10);
 
     const reverb = new Dattorro3DLoFiCore(sr);
     reverb.setProfile('lofi');
@@ -2661,8 +2644,8 @@
         subSynth.processBlock(pL, pR, yL, yR, effBass);
         subComp.processBlock(yL, yR, cL, cR);
         for (let i = 0; i < count; i++) {
-          bL[i] += cL[i] * subDriveGain;
-          bR[i] += cR[i] * subDriveGain;
+          bL[i] = (bL[i] + cL[i] * subDriveGain) * bassTrim;
+          bR[i] = (bR[i] + cR[i] * subDriveGain) * bassTrim;
         }
       }
 
