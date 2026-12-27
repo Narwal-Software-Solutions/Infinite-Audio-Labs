@@ -61,6 +61,15 @@
           a0 = (A + 1.0) - (A - 1.0) * cosW + twoSqrtAAlpha;
           a1 = 2.0 * ((A - 1.0) - (A + 1.0) * cosW);
           a2 = (A + 1.0) - (A - 1.0) * cosW - twoSqrtAAlpha;
+        } else if (type === 'lowshelf') {
+          const A = Math.pow(10.0, gainDb / 40.0);
+          const twoSqrtAAlpha = 2.0 * Math.sqrt(A) * alpha;
+          b0 = A * ((A + 1.0) - (A - 1.0) * cosW + twoSqrtAAlpha);
+          b1 = 2.0 * A * ((A - 1.0) - (A + 1.0) * cosW);
+          b2 = A * ((A + 1.0) + (A - 1.0) * cosW - twoSqrtAAlpha);
+          a0 = (A + 1.0) + (A - 1.0) * cosW + twoSqrtAAlpha;
+          a1 = -2.0 * ((A - 1.0) + (A + 1.0) * cosW);
+          a2 = (A + 1.0) + (A - 1.0) * cosW - twoSqrtAAlpha;
         }
 
         this.b0 = b0 / a0;
@@ -362,42 +371,39 @@
         this.sr = sampleRate || 48000;
         const Q_BUTT = Math.SQRT1_2;
 
-        // Phase-Coherent LR4 Crossover at 112 Hz
-        this.lp1 = new BiquadDF2T('lowpass', 112.0, Q_BUTT, 0, this.sr);
-        this.lp2 = new BiquadDF2T('lowpass', 112.0, Q_BUTT, 0, this.sr);
-        this.hp1 = new BiquadDF2T('highpass', 112.0, Q_BUTT, 0, this.sr);
-        this.hp2 = new BiquadDF2T('highpass', 112.0, Q_BUTT, 0, this.sr);
+        // Phase-clean minimum-phase Studio Bass Low-Shelf + Sub Weight Bell (zero crossover notch)
+        this.bassShelf = new BiquadDF2T('lowshelf', 110.0, 0.72, 0.0, this.sr);
+        this.subWeightBell = new BiquadDF2T('peaking', 55.0, 0.85, 0.0, this.sr);
+        this.lowDetLp = new BiquadDF2T('lowpass', 105.0, Q_BUTT, 0.0, this.sr);
+        this.lastCfgAmt = -1.0;
 
-        this.subCleaner = new BiquadDF2T('highpass', 26.0, Q_BUTT, 0, this.sr);
-        this.airySubBell = new BiquadDF2T('peaking', 50.0, 0.72, 3.5, this.sr);
-        this.kickWeightBell = new BiquadDF2T('peaking', 82.0, 0.85, 1.8, this.sr);
-        this.sealLpf = new BiquadDF2T('lowpass', 118.0, Q_BUTT, 0, this.sr);
-
-        this.bloomAtk = 1.0 - Math.exp(-1.0 / (0.008 * this.sr));
-        this.bloomRel = 1.0 - Math.exp(-1.0 / (0.110 * this.sr));
-        this.bloomSlow = 1.0 - Math.exp(-1.0 / (0.350 * this.sr));
+        this.bloomAtk = 1.0 - Math.exp(-1.0 / (0.006 * this.sr));
+        this.bloomRel = 1.0 - Math.exp(-1.0 / (0.105 * this.sr));
+        this.bloomSlow = 1.0 - Math.exp(-1.0 / (0.320 * this.sr));
         this.envFast = 0.0;
         this.envAvg = 0.0;
 
-        this.guardAtk = 1.0 - Math.exp(-1.0 / (0.004 * this.sr));
-        this.guardRel = 1.0 - Math.exp(-1.0 / (0.090 * this.sr));
+        this.guardAtk = 1.0 - Math.exp(-1.0 / (0.003 * this.sr));
+        this.guardRel = 1.0 - Math.exp(-1.0 / (0.085 * this.sr));
         this.guardEnv = 0.0;
 
         this.amtSmooth = 0.0;
-        this.amtCoef = 1.0 - Math.exp(-1.0 / (0.030 * this.sr));
+        this.amtCoef = 1.0 - Math.exp(-1.0 / (0.025 * this.sr));
       }
 
       processBlock(inL, inR, outL, outR, targetAmt) {
         const len = outL.length;
+        if (targetAmt <= 0.0004 && this.amtSmooth <= 0.0004) {
+          for (let i = 0; i < len; i++) {
+            outL[i] = inL[i];
+            outR[i] = inR[i];
+          }
+          return;
+        }
 
-        // Always keep crossover filters warmed so parallel path stays phase-aligned
-        const lp1 = this.lp1, lp2 = this.lp2;
-        const hp1 = this.hp1, hp2 = this.hp2;
-        const subCleaner = this.subCleaner;
-        const airySubBell = this.airySubBell;
-        const kickWeightBell = this.kickWeightBell;
-        const sealLpf = this.sealLpf;
-
+        const bassShelf = this.bassShelf;
+        const subWeightBell = this.subWeightBell;
+        const lowDetLp = this.lowDetLp;
         const bAtk = this.bloomAtk, bRel = this.bloomRel, bSlow = this.bloomSlow;
         const gAtk = this.guardAtk, gRel = this.guardRel;
         const aCoef = this.amtCoef;
@@ -406,51 +412,45 @@
           this.amtSmooth += aCoef * (targetAmt - this.amtSmooth);
           const amt = this.amtSmooth;
 
+          if (Math.abs(amt - this.lastCfgAmt) > 0.0025 || (amt <= 0.0004 && this.lastCfgAmt > 0.0)) {
+            this.lastCfgAmt = amt;
+            const shelfDb = 8.8 * Math.pow(Math.max(0.0, amt), 0.86);
+            const bellDb = 3.2 * Math.max(0.0, amt);
+            bassShelf.setCoeffs('lowshelf', 110.0, 0.72, shelfDb, this.sr);
+            subWeightBell.setCoeffs('peaking', 55.0, 0.85, bellDb, this.sr);
+          }
+
           const xL = inL[i];
           const xR = inR[i];
 
-          const highL = hp2.procL(hp1.procL(xL));
-          const highR = hp2.procR(hp1.procR(xR));
-          const lowL = lp2.procL(lp1.procL(xL));
-          const lowR = lp2.procR(lp1.procR(xR));
+          const eqL = subWeightBell.procL(bassShelf.procL(xL));
+          const eqR = subWeightBell.procR(bassShelf.procR(xR));
 
-          if (amt <= 0.0004) {
-            outL[i] = xL;
-            outR[i] = xR;
-            continue;
-          }
-          const xoBlend = amt < 0.05 ? (amt / 0.05) : 1.0;
-
-          let aL = subCleaner.procL(lowL);
-          let aR = subCleaner.procR(lowR);
-
-          aL = sealLpf.procL(kickWeightBell.procL(airySubBell.procL(aL)));
-          aR = sealLpf.procR(kickWeightBell.procR(airySubBell.procR(aR)));
-
+          const lowL = lowDetLp.procL(xL);
+          const lowR = lowDetLp.procR(xR);
           const beatMag = 0.5 * (Math.abs(lowL) + Math.abs(lowR));
           this.envFast += (beatMag > this.envFast ? bAtk : bRel) * (beatMag - this.envFast);
           this.envAvg += bSlow * (beatMag - this.envAvg);
-          const transientRatio = Math.max(0.0, Math.min(1.0, (this.envFast - this.envAvg) * 3.0));
-          const bloomFactor = 1.0 + 0.14 * transientRatio;
+          const transientRatio = Math.max(0.0, Math.min(1.0, (this.envFast - this.envAvg) * 4.0));
 
-          // Pure, linear studio bass lift without square-wave harmonic buzz
-          const drive = 0.62 * Math.pow(amt, 0.90) * bloomFactor;
-          const addL = aL * drive;
-          const addR = aR * drive;
+          // Clean transient kick bloom (+0..22% low-band lift on kick hits)
+          const dynL = lowL * (0.22 * amt * transientRatio);
+          const dynR = lowR * (0.22 * amt * transientRatio);
 
+          const addL = (eqL - xL) + dynL;
+          const addR = (eqR - xR) + dynR;
           const addPeak = Math.max(Math.abs(addL), Math.abs(addR));
           this.guardEnv += (addPeak > this.guardEnv ? gAtk : gRel) * (addPeak - this.guardEnv);
+
           let guardGain = 1.0;
-          if (this.guardEnv > 0.42) {
-            const over = this.guardEnv - 0.42;
-            const targetPeak = 0.42 + (over / (1.0 + over * 2.6));
+          if (this.guardEnv > 0.48) {
+            const over = this.guardEnv - 0.48;
+            const targetPeak = 0.48 + (over / (1.0 + over * 2.2));
             guardGain = targetPeak / this.guardEnv;
           }
 
-          const wetL = highL + lowL + addL * guardGain;
-          const wetR = highR + lowR + addR * guardGain;
-          outL[i] = xL + (wetL - xL) * xoBlend;
-          outR[i] = xR + (wetR - xR) * xoBlend;
+          outL[i] = xL + addL * guardGain;
+          outR[i] = xR + addR * guardGain;
         }
       }
     }
@@ -526,8 +526,8 @@
 
           this.sampleCounter += 1.0;
 
-          // Positive-going fractional zero-crossing period detection with median rejection
-          if (this.prevTrack <= 0.0 && fSig > 0.0 && this.fundEnv > 0.005) {
+          // Positive-going fractional zero-crossing period detection with median rejection (-6 dBFS headroom aware)
+          if (this.prevTrack <= 0.0 && fSig > 0.0 && this.fundEnv > 0.0025) {
             const frac = -this.prevTrack / Math.max(1e-9, fSig - this.prevTrack);
             const crossTime = (this.sampleCounter - 1.0) + frac;
             const period = crossTime - this.lastCrossTime;
@@ -553,21 +553,20 @@
 
           // Decay tracking confidence if signal drops below threshold or stops crossing
           const sinceCross = this.sampleCounter - this.lastCrossTime;
-          const activeTrack = this.fundEnv > 0.006 && sinceCross < this.maxPeriod * 2.2;
-          const targetConf = activeTrack ? Math.min(1.0, (this.fundEnv - 0.005) * 40.0) : 0.0;
+          const activeTrack = this.fundEnv > 0.003 && sinceCross < this.maxPeriod * 2.2;
+          const targetConf = activeTrack ? Math.min(1.0, (this.fundEnv - 0.0025) * 80.0) : 0.0;
           this.confidence += (targetConf > this.confidence ? this.confAtk : this.confRel) * (targetConf - this.confidence);
 
           this.phaseInc += this.incSmooth * (this.targetInc - this.phaseInc);
           this.phase += this.phaseInc;
           if (this.phase >= 6.283185307179586) this.phase -= 6.283185307179586;
 
-          // Pure 25-45 Hz sine wave scaled to fundamental envelope & confidence
-          const rawSub = Math.sin(this.phase) * this.fundEnv * 1.35 * this.confidence;
+          // Pure 25-45 Hz sine wave scaled to fundamental envelope & confidence + compressed fundamental weight
+          const rawSub = Math.sin(this.phase) * this.fundEnv * 1.45 * this.confidence;
           const cleanSub = subLp.procL(subHp.procL(rawSub));
 
-          // Output only pure 25-45 Hz sub-octave sine (no duplicate <95 Hz passband)
-          const subOctaveGain = amt > 0.001 ? 0.42 * Math.pow(amt, 0.92) * Math.min(1.0, amt * 3.0) : 0.0;
-          const subOut = cleanSub * subOctaveGain;
+          const subOctaveGain = amt > 0.001 ? 0.58 * Math.pow(amt, 0.88) * Math.min(1.0, amt * 3.0) : 0.0;
+          const subOut = cleanSub * subOctaveGain + fSig * (0.28 * amt);
 
           outL[i] = subOut;
           outR[i] = subOut;
@@ -1312,8 +1311,8 @@
         super();
         const sr = sampleRate;
         this.sr = sr;
-        this.mainHpf = new BiquadDF2T('highpass', 26.0, 0.707, 0.0, sr);
-        this.mainMud = new BiquadDF2T('peaking', 230.0, 1.1, 0.0, sr);
+        this.mainHpf = new BiquadDF2T('highpass', 24.0, 0.707, 0.0, sr);
+        this.mainMud = new BiquadDF2T('peaking', 225.0, 1.0, 0.0, sr);
         this.lastMudDb = 0.0;
         this.bassCore = new AiryBassAddonCore(sr);
 
@@ -1392,10 +1391,10 @@
         let postBassR = dR;
 
         if (effBass > 0.0004 || targetBass > 0.0004) {
-          const mudDb = -3.0 * effBass;
+          const mudDb = -1.2 * effBass;
           if (Math.abs(mudDb - this.lastMudDb) > 0.02) {
             this.lastMudDb = mudDb;
-            this.mainMud.setCoeffs('peaking', 230.0, 1.1, mudDb, this.sr);
+            this.mainMud.setCoeffs('peaking', 225.0, 1.0, mudDb, this.sr);
           }
           const xoBlend = effBass < 0.05 ? (effBass / 0.05) : 1.0;
           for (let i = 0; i < len; i++) {
@@ -1406,17 +1405,16 @@
           }
           this.bassCore.processBlock(mL, mR, bL, bR, effBass);
 
-          const subDriveGain = 0.75 * Math.pow(effBass, 0.90);
+          const subDriveGain = 0.85 * Math.pow(effBass, 0.88);
           for (let i = 0; i < len; i++) {
             pL[i] = this.subLp2.procL(this.subLp1.procL(dL[i]));
             pR[i] = this.subLp2.procR(this.subLp1.procR(dR[i]));
           }
           this.subSynth.processBlock(pL, pR, yL, yR, effBass);
           this.subComp.processBlock(yL, yR, cL, cR);
-          const bassTrim = 1.0 - 0.15 * effBass;
           for (let i = 0; i < len; i++) {
-            bL[i] = (bL[i] + cL[i] * subDriveGain) * bassTrim;
-            bR[i] = (bR[i] + cR[i] * subDriveGain) * bassTrim;
+            bL[i] += cL[i] * subDriveGain;
+            bR[i] += cR[i] * subDriveGain;
           }
           postBassL = bL;
           postBassR = bR;
@@ -1950,7 +1948,7 @@
     const now = audioCtx.currentTime;
     const tc = immediate ? 0.002 : 0.030;
     const effBass = Math.max(0, Math.min(100, state.bass)) / 100.0;
-    const mudCutDb = -2.5 * effBass;
+    const mudCutDb = -1.2 * effBass;
 
     if (studioNode) {
       studioNode.parameters.get('bass').setTargetAtTime(effBass, now, tc);
@@ -2615,9 +2613,8 @@
     const reverbMix = state.reverb / 100.0;
     const smoothAmt = state.hfSmooth / 100.0;
     const volGain = volumeToGain(state.volume);
-    const subDriveGain = 0.75 * Math.pow(effBass, 0.90);
-    const bassTrim = 1.0 - 0.15 * effBass;
-    const mudCutDb = -3.0 * effBass;
+    const subDriveGain = 0.85 * Math.pow(effBass, 0.88);
+    const mudCutDb = -1.2 * effBass;
 
     const tailSec = reverbMix > 0.001 ? 4.0 : 0.15;
     const totalFrames = Math.ceil((decodedBuffer.duration + tailSec) * sr);
@@ -2631,8 +2628,8 @@
     player.playing = true;
     player.fadeGain = 1.0;
 
-    const mainHpf = new BiquadDF2T('highpass', 26.0, 0.707, 0.0, sr);
-    const mainMud = new BiquadDF2T('peaking', 230.0, 1.1, mudCutDb, sr);
+    const mainHpf = new BiquadDF2T('highpass', 24.0, 0.707, 0.0, sr);
+    const mainMud = new BiquadDF2T('peaking', 225.0, 1.0, mudCutDb, sr);
     const bassCore = new AiryBassAddonCore(sr);
     bassCore.amtSmooth = effBass;
 
@@ -2699,8 +2696,8 @@
         subSynth.processBlock(pL, pR, yL, yR, effBass);
         subComp.processBlock(yL, yR, cL, cR);
         for (let i = 0; i < count; i++) {
-          bL[i] = (bL[i] + cL[i] * subDriveGain) * bassTrim;
-          bR[i] = (bR[i] + cR[i] * subDriveGain) * bassTrim;
+          bL[i] += cL[i] * subDriveGain;
+          bR[i] += cR[i] * subDriveGain;
         }
       }
 
