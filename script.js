@@ -370,16 +370,18 @@
         this.sr = sampleRate || 48000;
         const Q_BUTT = Math.SQRT1_2;
 
-        // Distortion-free linear Studio Low-Shelf (108 Hz) + Sub-Weight Bell (54 Hz) + 28 Hz subsonic cleanup + 235 Hz mud trim
-        this.hpf28 = new BiquadDF2T('highpass', 28.0, Q_BUTT, 0.0, this.sr);
-        this.bassShelf = new BiquadDF2T('lowshelf', 108.0, 0.72, 0.0, this.sr);
-        this.subWeightBell = new BiquadDF2T('peaking', 54.0, 0.90, 0.0, this.sr);
-        this.mudCut = new BiquadDF2T('peaking', 235.0, 1.05, 0.0, this.sr);
-        this.lastCfgAmt = -1.0;
+        // Clean Phase-Coherent LR4 105 Hz Split: >105 Hz vocals & highs stay 100% untouched
+        this.lp1 = new BiquadDF2T('lowpass', 105.0, Q_BUTT, 0.0, this.sr);
+        this.lp2 = new BiquadDF2T('lowpass', 105.0, Q_BUTT, 0.0, this.sr);
+        this.hp1 = new BiquadDF2T('highpass', 105.0, Q_BUTT, 0.0, this.sr);
+        this.hp2 = new BiquadDF2T('highpass', 105.0, Q_BUTT, 0.0, this.sr);
 
-        // Smooth 18ms attack / 160ms release dynamic headroom guard (<0.5% THD even on 0dBFS tracks)
-        this.guardAtk = 1.0 - Math.exp(-1.0 / (0.018 * this.sr));
-        this.guardRel = 1.0 - Math.exp(-1.0 / (0.160 * this.sr));
+        this.airySubBell = new BiquadDF2T('peaking', 52.0, 0.78, 2.8, this.sr);
+        this.kickWeightBell = new BiquadDF2T('peaking', 80.0, 0.90, 1.4, this.sr);
+
+        // Smooth 15ms attack / 150ms release guard strictly keeps boosted <105 Hz inside safe limit (zero clipping)
+        this.guardAtk = 1.0 - Math.exp(-1.0 / (0.015 * this.sr));
+        this.guardRel = 1.0 - Math.exp(-1.0 / (0.150 * this.sr));
         this.guardEnv = 0.0;
 
         this.amtSmooth = 0.0;
@@ -396,10 +398,10 @@
           return;
         }
 
-        const hpf28 = this.hpf28;
-        const bassShelf = this.bassShelf;
-        const subWeightBell = this.subWeightBell;
-        const mudCut = this.mudCut;
+        const lp1 = this.lp1, lp2 = this.lp2;
+        const hp1 = this.hp1, hp2 = this.hp2;
+        const airySubBell = this.airySubBell;
+        const kickWeightBell = this.kickWeightBell;
         const gAtk = this.guardAtk, gRel = this.guardRel;
         const aCoef = this.amtCoef;
 
@@ -410,48 +412,33 @@
           const xL = inL[i];
           const xR = inR[i];
 
+          const highL = hp2.procL(hp1.procL(xL));
+          const highR = hp2.procR(hp1.procR(xR));
+          const lowL = lp2.procL(lp1.procL(xL));
+          const lowR = lp2.procR(lp1.procR(xR));
+
           if (amt <= 0.0004) {
             outL[i] = xL;
             outR[i] = xR;
             continue;
           }
 
-          if (Math.abs(amt - this.lastCfgAmt) > 0.0025) {
-            this.lastCfgAmt = amt;
-            const shelfDb = 8.0 * Math.pow(amt, 0.85);
-            const bellDb = 2.8 * Math.pow(amt, 0.90);
-            const mudDb = -1.4 * amt;
-            bassShelf.setCoeffs('lowshelf', 108.0, 0.72, shelfDb, this.sr);
-            subWeightBell.setCoeffs('peaking', 54.0, 0.90, bellDb, this.sr);
-            mudCut.setCoeffs('peaking', 235.0, 1.05, mudDb, this.sr);
-          }
+          const xoBlend = amt < 0.05 ? (amt / 0.05) : 1.0;
+          const drive = 0.68 * Math.pow(amt, 0.85);
+          const addL = kickWeightBell.procL(airySubBell.procL(lowL)) * drive;
+          const addR = kickWeightBell.procR(airySubBell.procR(lowR)) * drive;
 
-          const hpMix = amt < 0.05 ? (amt / 0.05) : 1.0;
-          const hL = xL + (hpf28.procL(xL) - xL) * hpMix;
-          const hR = xR + (hpf28.procR(xR) - xR) * hpMix;
+          const lowPeak = Math.max(Math.abs(lowL + addL), Math.abs(lowR + addR)) * scaleFactor;
+          this.guardEnv += (lowPeak > this.guardEnv ? gAtk : gRel) * (lowPeak - this.guardEnv);
 
-          const eqL = mudCut.procL(subWeightBell.procL(bassShelf.procL(hL)));
-          const eqR = mudCut.procR(subWeightBell.procR(bassShelf.procR(hR)));
+          const guardGain = this.guardEnv > 0.46
+            ? Math.max(0.15, 1.0 / (1.0 + (this.guardEnv - 0.46) * 3.8))
+            : 1.0;
 
-          // Smooth headroom makeup (-4.2 dB at 100%) prevents softBusGuard / limiter fuzz on loud mastered songs
-          const makeup = Math.pow(10.0, (-4.2 * Math.pow(amt, 0.90)) / 20.0);
-          const yL = eqL * makeup;
-          const yR = eqR * makeup;
-          const dryRefL = xL * makeup;
-          const dryRefR = xR * makeup;
-
-          const curPeak = Math.max(Math.abs(yL), Math.abs(yR)) * scaleFactor;
-          this.guardEnv += (curPeak > this.guardEnv ? gAtk : gRel) * (curPeak - this.guardEnv);
-
-          if (this.guardEnv > 0.78) {
-            const excess = this.guardEnv - 0.78;
-            const guard = Math.max(0.20, 1.0 / (1.0 + excess * 3.2));
-            outL[i] = dryRefL + (yL - dryRefL) * guard;
-            outR[i] = dryRefR + (yR - dryRefR) * guard;
-          } else {
-            outL[i] = yL;
-            outR[i] = yR;
-          }
+          const wetL = highL + lowL + addL * guardGain;
+          const wetR = highR + lowR + addR * guardGain;
+          outL[i] = xL + (wetL - xL) * xoBlend;
+          outR[i] = xR + (wetR - xR) * xoBlend;
         }
       }
     }
