@@ -1286,10 +1286,9 @@
   const softBusGuardSample = new Function(`${SOFT_BUS_GUARD_SRC}; return softBusGuardSample;`)();
 
   // =========================================================================
-  // 2. UNIFIED SINGLE-THREAD AUDIOWORKLET DSP PIPELINE (ZERO UNDERRUNS)
+  // 2. UNIFIED SINGLE-THREAD AUDIOWORKLET EFFECT PIPELINE (NATIVE PLAYBACK)
   // =========================================================================
   const STUDIO_DSP_WORKLET_URL = URL.createObjectURL(new Blob([`
-    ${SIMPLE_PLAYER_CORE_SRC}
     ${AIRY_BASS_CORE_SRC}
     ${VELVET_SUB_SYNTH_CORE_SRC}
     ${DATTORRO_CORE_SRC}
@@ -1313,7 +1312,6 @@
         super();
         const sr = sampleRate;
         this.sr = sr;
-        this.player = new SimplePlayerCore(sr);
         this.mainHpf = new BiquadDF2T('highpass', 26.0, 0.707, 0.0, sr);
         this.mainMud = new BiquadDF2T('peaking', 230.0, 1.1, 0.0, sr);
         this.lastMudDb = 0.0;
@@ -1338,36 +1336,14 @@
 
         this.allocScratch(128);
 
-        this.reportInterval = Math.max(256, Math.round(sr / 15));
-        this.reportCount = 0;
         this.meterInterval = Math.max(256, Math.round(sr / 18));
         this.meterCount = 0;
-        this.posMsg = { type: 'pos', pos: 0 };
-        this.endedMsg = { type: 'ended' };
         this.meterMsg = { type: 'meter', peakL: 0, peakR: 0, grDb: 0, shortTermLufs: -Infinity };
-
-        this.port.onmessage = (e) => {
-          const d = e.data;
-          if (!d) return;
-          if (d.type === 'load') {
-            this.player.loadBuffers(d.left, d.right);
-          } else if (d.type === 'play') {
-            if (typeof d.pos === 'number') this.player.seek(d.pos);
-            this.player.playing = true;
-            this.player.stopping = false;
-          } else if (d.type === 'pause') {
-            this.player.stopping = true;
-          } else if (d.type === 'seek') {
-            this.player.seek(d.pos);
-          } else if (d.type === 'params') {
-            if (typeof d.loop === 'boolean') this.player.loop = d.loop;
-          }
-        };
       }
 
       allocScratch(n) {
         this.bufLen = n;
-        this.dL = new Float32Array(n); this.dR = new Float32Array(n);
+        this.zL = new Float32Array(n); this.zR = new Float32Array(n);
         this.mL = new Float32Array(n); this.mR = new Float32Array(n);
         this.bL = new Float32Array(n); this.bR = new Float32Array(n);
         this.pL = new Float32Array(n); this.pR = new Float32Array(n);
@@ -1384,7 +1360,21 @@
         const len = out[0].length;
         if (len !== this.bufLen) this.allocScratch(len);
 
-        const dL = this.dL, dR = this.dR;
+        const inp = inputs[0];
+        const hasInput = Boolean(inp && inp.length > 0 && inp[0] && inp[0].length === len);
+        const targetReverb = parameters.reverb[0];
+        const targetBass = parameters.bass[0];
+        const targetHf = parameters.hfSmooth[0];
+        const targetVol = parameters.volGain[0];
+
+        if (!hasInput && this.reverb.mixSmooth <= 0.0005 && targetReverb <= 0.0005 && this.limiter.gain >= 0.99999) {
+          out[0].fill(0);
+          out[1].fill(0);
+          return true;
+        }
+
+        const dL = hasInput ? inp[0] : this.zL;
+        const dR = hasInput ? (inp.length > 1 ? inp[1] : inp[0]) : this.zR;
         const mL = this.mL, mR = this.mR;
         const bL = this.bL, bR = this.bR;
         const pL = this.pL, pR = this.pR;
@@ -1394,21 +1384,14 @@
         const hL = this.hL, hR = this.hR;
         const kL = this.kL, kR = this.kR;
 
-        const ended = this.player.renderBlock(dL, dR);
-
-        const targetReverb = parameters.reverb[0];
-        const targetBass = parameters.bass[0];
-        const targetHf = parameters.hfSmooth[0];
-        const targetVol = parameters.volGain[0];
-
         this.bassSmooth += this.paramCoef * (targetBass - this.bassSmooth);
         this.volSmooth += this.paramCoef * (targetVol - this.volSmooth);
         const effBass = this.bassSmooth;
 
-        if (effBass <= 0.0004 && targetBass <= 0.0004) {
-          bL.set(dL);
-          bR.set(dR);
-        } else {
+        let postBassL = dL;
+        let postBassR = dR;
+
+        if (effBass > 0.0004 || targetBass > 0.0004) {
           const mudDb = -3.0 * effBass;
           if (Math.abs(mudDb - this.lastMudDb) > 0.02) {
             this.lastMudDb = mudDb;
@@ -1435,30 +1418,36 @@
             bL[i] = (bL[i] + cL[i] * subDriveGain) * bassTrim;
             bR[i] = (bR[i] + cR[i] * subDriveGain) * bassTrim;
           }
+          postBassL = bL;
+          postBassR = bR;
         }
 
-        this.reverb.processBlock(bL, bR, rL, rR, targetReverb, 0.35, 26, null, null);
-        this.hfSmooth.processBlock(rL, rR, hL, hR, targetHf, targetReverb);
+        let postRevL = postBassL;
+        let postRevR = postBassR;
+        if (targetReverb > 0.0005 || this.reverb.mixSmooth > 0.0005) {
+          this.reverb.processBlock(postBassL, postBassR, rL, rR, targetReverb, 0.35, 26, null, null);
+          postRevL = rL;
+          postRevR = rR;
+        }
+
+        let postHfL = postRevL;
+        let postHfR = postRevR;
+        if (targetHf > 0.0005 || this.hfSmooth.amtSmooth > 0.0005) {
+          this.hfSmooth.processBlock(postRevL, postRevR, hL, hR, targetHf, targetReverb);
+          postHfL = hL;
+          postHfR = hR;
+        }
 
         const gStage = this.volSmooth * 2.0;
         for (let i = 0; i < len; i++) {
-          hL[i] = softBusGuardSample(hL[i] * gStage);
-          hR[i] = softBusGuardSample(hR[i] * gStage);
+          hL[i] = softBusGuardSample(postHfL[i] * gStage);
+          hR[i] = softBusGuardSample(postHfR[i] * gStage);
         }
         this.masterComp.processBlock(hL, hR, kL, kR);
         this.limiter.processBlock(kL, kR, out[0], out[1], 1.0, 0.95);
 
         for (let i = 0; i < len; i++) {
           this.procLufs.pushSample(out[0][i] * 0.95, out[1][i] * 0.95);
-        }
-
-        this.reportCount += len;
-        if (ended) {
-          this.port.postMessage(this.endedMsg);
-        } else if (this.reportCount >= this.reportInterval) {
-          this.reportCount = 0;
-          this.posMsg.pos = this.player.readPos;
-          this.port.postMessage(this.posMsg);
         }
 
         this.meterCount += len;
@@ -1572,14 +1561,16 @@
   let audioCtx = null;
   let decodedBuffer = null;
   let studioNode = null;
+  let activeSource = null;
+  let activeSourceGain = null;
+  let srcStartCtxTime = 0;
+  let srcStartOffset = 0;
+  let lastScrubStartAt = 0;
   let masterFinalGain = null;
   let analyserFFT = null;
   let isExporting = false;
 
   // Fallback Nodes (if AudioWorklet is restricted)
-  let fbSource = null;
-  let fbStartCtxTime = 0;
-  let fbStartOffset = 0;
   let fbSourceBus = null;
   let fbMainHpf24 = null;
   let fbMainMudEq260 = null;
@@ -1672,7 +1663,7 @@
   async function ensureAudioGraph(resumeIfNeeded = false) {
     if (!audioCtx) {
       const AC = window.AudioContext || window.webkitAudioContext;
-      audioCtx = new AC({ latencyHint: 'playback' });
+      audioCtx = new AC({ latencyHint: 'interactive' });
       state.sampleRate = audioCtx.sampleRate;
     }
     if (resumeIfNeeded && (audioCtx.state === 'suspended' || audioCtx.state === 'interrupted')) {
@@ -1693,23 +1684,14 @@
       await audioCtx.audioWorklet.addModule(STUDIO_DSP_WORKLET_URL);
 
       studioNode = new AudioWorkletNode(audioCtx, 'studio-dsp-processor', {
-        numberOfInputs: 0,
+        numberOfInputs: 1,
         numberOfOutputs: 1,
         outputChannelCount: [2]
       });
       studioNode.port.onmessage = (e) => {
         const d = e.data;
-        if (!d) return;
-        if (d.type === 'meter') {
+        if (d && d.type === 'meter') {
           liveMeter = d;
-        } else if (d.type === 'pos' && !isScrubbing) {
-          state.currentSample = d.pos;
-          saveTabUiState(false);
-        } else if (d.type === 'ended') {
-          state.isPlaying = false;
-          state.currentSample = 0;
-          saveTabUiState(true);
-          updatePlayUI();
         }
       };
 
@@ -2000,7 +1982,6 @@
     const volGain = volumeToGain(state.volume);
 
     if (studioNode) {
-      studioNode.port.postMessage({ type: 'params', loop: state.loop });
       studioNode.parameters.get('reverb').setTargetAtTime(mix, now, tc);
       studioNode.parameters.get('hfSmooth').setTargetAtTime(smoothAmt, now, tc);
       studioNode.parameters.get('volGain').setTargetAtTime(volGain, now, tc);
@@ -2041,8 +2022,30 @@
   };
 
   // =========================================================================
-  // 7. TRANSPORT: PLAY / PAUSE / SEEK / SKIP
+  // 7. TRANSPORT: PLAY / PAUSE / SEEK / SKIP (NATIVE C++ AUDIOBUFFERSOURCENODE)
   // =========================================================================
+  function stopActiveSource(fadeOut = true) {
+    const oldSrc = activeSource;
+    const oldGain = activeSourceGain;
+    activeSource = null;
+    activeSourceGain = null;
+    if (!oldSrc) return;
+    oldSrc.onended = null;
+    if (fadeOut && audioCtx && oldGain) {
+      const t0 = audioCtx.currentTime;
+      oldGain.gain.cancelScheduledValues(t0);
+      oldGain.gain.setValueAtTime(oldGain.gain.value, t0);
+      oldGain.gain.linearRampToValueAtTime(0.0, t0 + 0.006);
+      try { oldSrc.stop(t0 + 0.008); } catch (_) {}
+      setTimeout(() => {
+        try { oldSrc.disconnect(); oldGain.disconnect(); } catch (_) {}
+      }, 30);
+    } else {
+      try { oldSrc.stop(); oldSrc.disconnect(); } catch (_) {}
+      if (oldGain) try { oldGain.disconnect(); } catch (_) {}
+    }
+  }
+
   async function startPlayback(fromSample = state.currentSample) {
     if (!decodedBuffer) return;
     await ensureAudioGraph(true);
@@ -2053,60 +2056,73 @@
     state.currentSample = pos;
     state.isPlaying = true;
 
-    if (studioNode) {
-      studioNode.port.postMessage({ type: 'play', pos });
-    } else {
-      stopFallback();
-      fbStartCtxTime = audioCtx.currentTime;
-      fbStartOffset = pos / decodedBuffer.sampleRate;
-      fbSource = audioCtx.createBufferSource();
-      fbSource.buffer = decodedBuffer;
-      fbSource.loop = state.loop;
-      fbSource.connect(fbSourceBus);
-      fbSource.start(0, fbStartOffset);
-      fbSource.onended = () => {
-        if (state.isPlaying && !state.loop) {
-          state.isPlaying = false;
-          state.currentSample = 0;
-          updatePlayUI();
-        }
-      };
-    }
-    updatePlayUI();
-  }
+    stopActiveSource(true);
 
-  function stopFallback() {
-    if (fbSource) {
-      try { fbSource.onended = null; fbSource.stop(); fbSource.disconnect(); } catch (_) {}
-      fbSource = null;
-    }
+    const src = audioCtx.createBufferSource();
+    const gain = audioCtx.createGain();
+    gain.channelCount = 2;
+    gain.channelCountMode = 'explicit';
+    gain.channelInterpretation = 'speakers';
+
+    src.buffer = decodedBuffer;
+    src.loop = state.loop;
+
+    const t0 = audioCtx.currentTime;
+    const offsetSec = Math.max(0, Math.min(decodedBuffer.duration - 0.001, pos / decodedBuffer.sampleRate));
+    const targetGain = state.useFallback ? 1.0 : 0.5;
+    gain.gain.setValueAtTime(0.0, t0);
+    gain.gain.linearRampToValueAtTime(targetGain, t0 + 0.006);
+
+    src.connect(gain);
+    gain.connect(state.useFallback ? fbSourceBus : studioNode);
+
+    srcStartCtxTime = t0;
+    srcStartOffset = offsetSec;
+    activeSource = src;
+    activeSourceGain = gain;
+
+    src.onended = () => {
+      if (activeSource === src && state.isPlaying && !state.loop) {
+        state.isPlaying = false;
+        state.currentSample = 0;
+        activeSource = null;
+        activeSourceGain = null;
+        try { src.disconnect(); gain.disconnect(); } catch (_) {}
+        saveTabUiState(true);
+        updatePlayUI();
+      }
+    };
+    src.start(0, offsetSec);
+    updatePlayUI();
   }
 
   function pausePlayback() {
     if (!state.isPlaying) return;
-    if (studioNode) {
-      studioNode.port.postMessage({ type: 'pause' });
-    } else if (fbSource && decodedBuffer) {
-      const elapsed = audioCtx.currentTime - fbStartCtxTime;
-      const sec = (fbStartOffset + elapsed) % decodedBuffer.duration;
+    if (decodedBuffer && audioCtx) {
+      const elapsed = Math.max(0, audioCtx.currentTime - srcStartCtxTime);
+      const sec = state.loop
+        ? (srcStartOffset + elapsed) % decodedBuffer.duration
+        : Math.min(decodedBuffer.duration, srcStartOffset + elapsed);
       state.currentSample = Math.floor(sec * decodedBuffer.sampleRate);
-      stopFallback();
     }
+    stopActiveSource(true);
     state.isPlaying = false;
     saveTabUiState(true);
     updatePlayUI();
   }
 
-  function seekToFraction(frac) {
+  function seekToFraction(frac, forceRestart = false) {
     if (!decodedBuffer) return;
     const clamped = Math.max(0, Math.min(0.999, frac));
     const targetSample = Math.floor(clamped * decodedBuffer.length);
     state.currentSample = targetSample;
-    saveTabUiState(true);
-    if (studioNode) {
-      studioNode.port.postMessage({ type: 'seek', pos: targetSample });
-    } else if (state.isPlaying) {
-      startPlayback(targetSample);
+    saveTabUiState(false);
+    if (state.isPlaying) {
+      const now = performance.now();
+      if (forceRestart || !isScrubbing || (now - lastScrubStartAt) > 70) {
+        lastScrubStartAt = now;
+        startPlayback(targetSample);
+      }
     }
   }
 
@@ -2116,9 +2132,7 @@
     const nextSample = Math.max(0, Math.min(decodedBuffer.length - 1, state.currentSample + deltaSamples));
     state.currentSample = nextSample;
     saveTabUiState(true);
-    if (studioNode) {
-      studioNode.port.postMessage({ type: 'seek', pos: nextSample });
-    } else if (state.isPlaying) {
+    if (state.isPlaying) {
       startPlayback(nextSample);
     }
   }
@@ -2129,6 +2143,7 @@
   async function loadBufferIntoStudio(buffer, name, opts = {}) {
     await ensureAudioGraph(false);
     pausePlayback();
+    stopActiveSource(false);
 
     decodedBuffer = buffer;
     state.trackName = name;
@@ -2138,18 +2153,6 @@
 
     const left = buffer.getChannelData(0);
     const right = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : left;
-
-    if (studioNode) {
-      const leftCopy = new Float32Array(left);
-      const rightCopy = new Float32Array(right);
-      studioNode.port.postMessage(
-        { type: 'load', left: leftCopy, right: rightCopy },
-        [leftCopy.buffer, rightCopy.buffer]
-      );
-      if (state.currentSample > 0) {
-        studioNode.port.postMessage({ type: 'seek', pos: state.currentSample });
-      }
-    }
 
     const bars = 360;
     const peaks = new Float32Array(bars);
@@ -2310,10 +2313,13 @@
     lastRenderDrawMs = nowMs;
     const t = nowMs * 0.001;
 
-    if (state.isPlaying && state.useFallback && fbSource && decodedBuffer) {
-      const elapsed = (audioCtx.currentTime - fbStartCtxTime);
-      const sec = (fbStartOffset + elapsed) % decodedBuffer.duration;
+    if (state.isPlaying && decodedBuffer && audioCtx && !isScrubbing) {
+      const elapsed = Math.max(0, audioCtx.currentTime - srcStartCtxTime);
+      const sec = state.loop
+        ? (srcStartOffset + elapsed) % decodedBuffer.duration
+        : Math.min(decodedBuffer.duration, srcStartOffset + elapsed);
       state.currentSample = Math.floor(sec * decodedBuffer.sampleRate);
+      saveTabUiState(false);
     }
 
     // --- A. 64-Bar Multi-Layered Liquid Spectrum Visualizer (Zero layout reads, zero shadowBlur stalls) ---
@@ -2847,8 +2853,17 @@
   el.btnSkipBack.addEventListener('click', () => skipBySeconds(-5));
   el.btnSkipFwd.addEventListener('click', () => skipBySeconds(5));
   el.btnLoop.addEventListener('click', () => {
-    state.loop = !state.loop;
-    if (fbSource) fbSource.loop = state.loop;
+    const nextLoop = !state.loop;
+    if (state.isPlaying && activeSource && decodedBuffer && audioCtx) {
+      const elapsed = Math.max(0, audioCtx.currentTime - srcStartCtxTime);
+      const curSec = state.loop
+        ? (srcStartOffset + elapsed) % decodedBuffer.duration
+        : Math.min(decodedBuffer.duration, srcStartOffset + elapsed);
+      srcStartOffset = curSec;
+      srcStartCtxTime = audioCtx.currentTime;
+      activeSource.loop = nextLoop;
+    }
+    state.loop = nextLoop;
     syncUI();
   });
   el.btnExport.addEventListener('click', exportStudioWav);
@@ -2869,22 +2884,31 @@
   }
 
   // Waveform Seeking (Click + Drag)
-  function scrubFromClientX(clientX) {
+  function scrubFromClientX(clientX, forceRestart = false) {
     if (!decodedBuffer) return;
     const rect = el.waveCanvas.getBoundingClientRect();
     const frac = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    seekToFraction(frac);
+    seekToFraction(frac, forceRestart);
+  }
+
+  function finishScrub() {
+    if (!isScrubbing) return;
+    isScrubbing = false;
+    if (state.isPlaying && decodedBuffer) {
+      startPlayback(state.currentSample);
+    }
+    saveTabUiState(true);
   }
 
   el.waveCanvas.addEventListener('mousedown', (e) => {
     if (!decodedBuffer) return;
     isScrubbing = true;
-    scrubFromClientX(e.clientX);
+    scrubFromClientX(e.clientX, true);
   });
   window.addEventListener('mousemove', (e) => {
-    if (isScrubbing) scrubFromClientX(e.clientX);
+    if (isScrubbing) scrubFromClientX(e.clientX, false);
   });
-  window.addEventListener('mouseup', () => { isScrubbing = false; });
+  window.addEventListener('mouseup', finishScrub);
 
   el.waveCanvas.addEventListener('mousemove', (e) => {
     if (!decodedBuffer) return;
@@ -2899,12 +2923,12 @@
   el.waveCanvas.addEventListener('touchstart', (e) => {
     if (!decodedBuffer || !e.touches[0]) return;
     isScrubbing = true;
-    scrubFromClientX(e.touches[0].clientX);
+    scrubFromClientX(e.touches[0].clientX, true);
   }, { passive: true });
   el.waveCanvas.addEventListener('touchmove', (e) => {
-    if (isScrubbing && e.touches[0]) scrubFromClientX(e.touches[0].clientX);
+    if (isScrubbing && e.touches[0]) scrubFromClientX(e.touches[0].clientX, false);
   }, { passive: true });
-  el.waveCanvas.addEventListener('touchend', () => { isScrubbing = false; });
+  el.waveCanvas.addEventListener('touchend', finishScrub);
 
   // Working Studio Controls
   el.sliderReverb.addEventListener('input', (e) => { state.reverb = parseInt(e.target.value, 10); syncUI(); });
