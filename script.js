@@ -96,7 +96,7 @@
     }
   `;
 
-  // --- Stage 0: Sample-Accurate Stereo Player with 12 Hz DC Guard & -6.02 dBFS Headroom ---
+  // --- Stage 0: Sample-Accurate Stereo Player with Click-Free Fade & -6.02 dBFS Headroom ---
   const SIMPLE_PLAYER_CORE_SRC = `
     class SimplePlayerCore {
       constructor(sampleRate) {
@@ -109,9 +109,6 @@
         this.stopping = false;
         this.loop = true;
         this.headroom = 0.5; // -6.02 dBFS exact working headroom
-        this.dcCoef = Math.exp(-2.0 * Math.PI * 12.0 / this.sr);
-        this.dcXL = 0.0; this.dcYL = 0.0;
-        this.dcXR = 0.0; this.dcYR = 0.0;
         this.fadeGain = 0.0;
         this.fadeStep = 1.0 / Math.max(1, Math.round(0.005 * this.sr));
       }
@@ -125,8 +122,6 @@
 
       seek(samplePos) {
         this.readPos = Math.max(0, Math.min(Math.max(0, this.srcLen - 1), Math.floor(samplePos || 0)));
-        this.dcXL = 0.0; this.dcYL = 0.0;
-        this.dcXR = 0.0; this.dcYR = 0.0;
         this.fadeGain = 0.0;
       }
 
@@ -142,7 +137,6 @@
         const srcR = this.srcR;
         const srcLen = this.srcLen;
         const hr = this.headroom;
-        const dcC = this.dcCoef;
         let ended = false;
 
         for (let i = 0; i < blockLen; i++) {
@@ -161,30 +155,29 @@
 
           let sL = 0.0, sR = 0.0;
           if (this.readPos < srcLen) {
-            sL = srcL[this.readPos];
-            sR = srcR[this.readPos];
+            const rL = srcL[this.readPos];
+            const rR = srcR[this.readPos];
+            sL = rL === rL && isFinite(rL) ? rL : 0.0;
+            sR = rR === rR && isFinite(rR) ? rR : 0.0;
             this.readPos++;
             if (this.readPos >= srcLen && this.loop) {
               this.readPos = 0;
             }
           } else if (this.loop) {
             this.readPos = 0;
-            sL = srcL[0];
-            sR = srcR[0];
+            const rL = srcL[0];
+            const rR = srcR[0];
+            sL = rL === rL && isFinite(rL) ? rL : 0.0;
+            sR = rR === rR && isFinite(rR) ? rR : 0.0;
             this.readPos = 1;
           } else {
             ended = true;
             this.playing = false;
           }
 
-          const dcOutL = sL - this.dcXL + dcC * this.dcYL;
-          this.dcXL = sL; this.dcYL = Math.abs(dcOutL) > 1e-20 ? dcOutL : 0.0;
-          const dcOutR = sR - this.dcXR + dcC * this.dcYR;
-          this.dcXR = sR; this.dcYR = Math.abs(dcOutR) > 1e-20 ? dcOutR : 0.0;
-
           const scale = this.fadeGain * hr;
-          outL[i] = dcOutL * scale;
-          outR[i] = dcOutR * scale;
+          outL[i] = sL * scale;
+          outR[i] = sR * scale;
         }
         return ended;
       }
@@ -431,10 +424,11 @@
           const lowR = lp2.procR(lp1.procR(xR));
 
           if (amt <= 0.0004) {
-            outL[i] = highL + lowL;
-            outR[i] = highR + lowR;
+            outL[i] = xL;
+            outR[i] = xR;
             continue;
           }
+          const xoBlend = amt < 0.05 ? (amt / 0.05) : 1.0;
 
           let aL = subCleaner.procL(lowL);
           let aR = subCleaner.procR(lowR);
@@ -473,8 +467,10 @@
             guardGain = targetPeak / this.guardEnv;
           }
 
-          outL[i] = highL + lowL + addL * guardGain;
-          outR[i] = highR + lowR + addR * guardGain;
+          const wetL = highL + lowL + addL * guardGain;
+          const wetR = highR + lowR + addR * guardGain;
+          outL[i] = xL + (wetL - xL) * xoBlend;
+          outR[i] = xR + (wetR - xR) * xoBlend;
         }
       }
     }
@@ -1040,6 +1036,7 @@
         this.atkCoef = Math.exp(-1.0 / Math.max(1.0, attackSec * this.sr));
         this.relCoef = Math.exp(-1.0 / Math.max(1.0, releaseSec * this.sr));
         this.envDb = -96.0;
+        this.minGrDb = 0.0;
       }
 
       processBlock(inL, inR, outL, outR) {
@@ -1050,6 +1047,7 @@
         const slope = 1.0 - (1.0 / this.ratio);
         const aC = this.atkCoef;
         const rC = this.relCoef;
+        let minGr = 0.0;
 
         for (let i = 0; i < len; i++) {
           const xL = inL[i];
@@ -1076,10 +1074,12 @@
             grDb = -slope * over;
           }
 
+          if (grDb < minGr) minGr = grDb;
           const g = grDb < -0.001 ? Math.pow(10.0, grDb / 20.0) : 1.0;
           outL[i] = xL * g;
           outR[i] = xR * g;
         }
+        this.minGrDb = minGr;
       }
     }
   `;
@@ -1088,9 +1088,9 @@
   const SOFT_BUS_GUARD_SRC = `
     function softBusGuardSample(x) {
       const ax = x < 0 ? -x : x;
-      if (ax <= 1.0) return x;
-      const ex = ax - 1.0;
-      const clamped = 1.0 + 0.45 * Math.tanh(ex / 0.45);
+      if (ax <= 1.15) return x;
+      const ex = ax - 1.15;
+      const clamped = 1.15 + 0.45 * Math.tanh(ex / 0.45);
       return x < 0 ? -clamped : clamped;
     }
   `;
@@ -1123,11 +1123,12 @@
         this.oddPrevL = 0;
         this.oddPrevR = 0;
         this.osMix = 0.0;
-        this.osRel = 1.0 - Math.exp(-1.0 / (0.012 * this.sr));
+        this.osAtk = 1.0 - Math.exp(-1.0 / (0.002 * this.sr));
+        this.osRel = 1.0 - Math.exp(-1.0 / (0.015 * this.sr));
 
         this.gain = 1.0;
-        this.atkCoef = Math.exp(-1.0 / Math.max(1.0, 0.0012 * this.sr));
-        this.relCoef = Math.exp(-1.0 / Math.max(1.0, 0.060 * this.sr));
+        this.atkCoef = Math.exp(-1.0 / Math.max(1.0, 0.0007 * this.sr));
+        this.relCoef = Math.exp(-1.0 / Math.max(1.0, 0.065 * this.sr));
 
         this.volSmooth = 1.0;
         this.volCoef = 1.0 - Math.exp(-1.0 / (0.015 * this.sr));
@@ -1229,7 +1230,7 @@
           // Anti-aliasing [0.25, 0.5, 0.25] decimator engaged smoothly during nonlinear limiting
           const limitingActive = (appliedGain < 0.998 || midGain < 0.998 || dPeak * this.gain > ceil * 0.96 || midPeak * this.gain > ceil * 0.96);
           if (limitingActive) {
-            this.osMix = 1.0;
+            this.osMix += this.osAtk * (1.0 - this.osMix);
           } else {
             this.osMix += this.osRel * (0.0 - this.osMix);
           }
@@ -1266,218 +1267,191 @@
   const softBusGuardSample = new Function(`${SOFT_BUS_GUARD_SRC}; return softBusGuardSample;`)();
 
   // =========================================================================
-  // 2. INLINE AUDIOWORKLET BLOB URLS
+  // 2. UNIFIED SINGLE-THREAD AUDIOWORKLET DSP PIPELINE (ZERO UNDERRUNS)
   // =========================================================================
-  const PLAYER_WORKLET_URL = URL.createObjectURL(new Blob([`
+  const STUDIO_DSP_WORKLET_URL = URL.createObjectURL(new Blob([`
     ${SIMPLE_PLAYER_CORE_SRC}
-    class SimplePlayerWorklet extends AudioWorkletProcessor {
+    ${AIRY_BASS_CORE_SRC}
+    ${VELVET_SUB_SYNTH_CORE_SRC}
+    ${DATTORRO_CORE_SRC}
+    ${HF_SMOOTHNESS_CORE_SRC}
+    ${SOFT_KNEE_COMP_CORE_SRC}
+    ${SOFT_BUS_GUARD_SRC}
+    ${LIMITER_CORE_SRC}
+    ${BS1770_CORE_SRC}
+
+    class StudioDspWorklet extends AudioWorkletProcessor {
+      static get parameterDescriptors() {
+        return [
+          { name: 'reverb', defaultValue: 0, minValue: 0, maxValue: 1, automationRate: 'k-rate' },
+          { name: 'bass', defaultValue: 0, minValue: 0, maxValue: 1, automationRate: 'k-rate' },
+          { name: 'hfSmooth', defaultValue: 0, minValue: 0, maxValue: 1, automationRate: 'k-rate' },
+          { name: 'volGain', defaultValue: 1.0, minValue: 0.0, maxValue: 2.5, automationRate: 'k-rate' }
+        ];
+      }
+
       constructor() {
         super();
-        this.core = new SimplePlayerCore(sampleRate);
-        this.reportInterval = Math.max(256, Math.round(sampleRate / 30));
+        const sr = sampleRate;
+        this.sr = sr;
+        this.player = new SimplePlayerCore(sr);
+        this.mainHpf = new BiquadDF2T('highpass', 24.0, 0.707, 0.0, sr);
+        this.mainMud = new BiquadDF2T('peaking', 260.0, 1.4, 0.0, sr);
+        this.lastMudDb = 0.0;
+        this.bassCore = new AiryBassAddonCore(sr);
+
+        this.subLp1 = new BiquadDF2T('lowpass', 95.0, 0.707, 0.0, sr);
+        this.subLp2 = new BiquadDF2T('lowpass', 95.0, 0.707, 0.0, sr);
+        this.subSynth = new VelvetSubSynthCore(sr);
+        this.subComp = new SoftKneeCompressorCore(sr, -24.0, 12.0, 4.0, 0.015, 0.08);
+
+        this.reverb = new Dattorro3DLoFiCore(sr);
+        this.reverb.setProfile('lofi');
+        this.hfSmooth = new HighFreqSmoothnessCore(sr);
+
+        this.masterComp = new SoftKneeCompressorCore(sr, -2.0, 6.0, 4.0, 0.005, 0.120);
+        this.limiter = new LookaheadLimiterCore(sr, 0.985);
+        this.procLufs = new BS1770LoudnessCore(sr);
+
+        this.bassSmooth = 0.0;
+        this.volSmooth = 1.0;
+        this.paramCoef = 1.0 - Math.exp(-128.0 / (0.030 * sr));
+
+        const n = 256;
+        this.dL = new Float32Array(n); this.dR = new Float32Array(n);
+        this.mL = new Float32Array(n); this.mR = new Float32Array(n);
+        this.bL = new Float32Array(n); this.bR = new Float32Array(n);
+        this.pL = new Float32Array(n); this.pR = new Float32Array(n);
+        this.yL = new Float32Array(n); this.yR = new Float32Array(n);
+        this.cL = new Float32Array(n); this.cR = new Float32Array(n);
+        this.rL = new Float32Array(n); this.rR = new Float32Array(n);
+        this.hL = new Float32Array(n); this.hR = new Float32Array(n);
+        this.kL = new Float32Array(n); this.kR = new Float32Array(n);
+
+        this.reportInterval = Math.max(256, Math.round(sr / 30));
         this.reportCount = 0;
+        this.meterInterval = Math.max(256, Math.round(sr / 24));
+        this.meterCount = 0;
 
         this.port.onmessage = (e) => {
           const d = e.data;
           if (!d) return;
           if (d.type === 'load') {
-            this.core.loadBuffers(d.left, d.right);
+            this.player.loadBuffers(d.left, d.right);
           } else if (d.type === 'play') {
-            if (typeof d.pos === 'number') this.core.seek(d.pos);
-            this.core.playing = true;
-            this.core.stopping = false;
+            if (typeof d.pos === 'number') this.player.seek(d.pos);
+            this.player.playing = true;
+            this.player.stopping = false;
           } else if (d.type === 'pause') {
-            this.core.stopping = true;
+            this.player.stopping = true;
           } else if (d.type === 'seek') {
-            this.core.seek(d.pos);
+            this.player.seek(d.pos);
           } else if (d.type === 'params') {
-            if (typeof d.loop === 'boolean') this.core.loop = d.loop;
+            if (typeof d.loop === 'boolean') this.player.loop = d.loop;
           }
         };
       }
 
-      process(inputs, outputs) {
+      process(inputs, outputs, parameters) {
         const out = outputs[0];
         if (!out || out.length < 2) return true;
-        const ended = this.core.renderBlock(out[0], out[1]);
-        this.reportCount += out[0].length;
+        const len = out[0].length;
+        const sub = (a) => (len <= a.length ? a.subarray(0, len) : new Float32Array(len));
+
+        const dL = sub(this.dL), dR = sub(this.dR);
+        const mL = sub(this.mL), mR = sub(this.mR);
+        const bL = sub(this.bL), bR = sub(this.bR);
+        const pL = sub(this.pL), pR = sub(this.pR);
+        const yL = sub(this.yL), yR = sub(this.yR);
+        const cL = sub(this.cL), cR = sub(this.cR);
+        const rL = sub(this.rL), rR = sub(this.rR);
+        const hL = sub(this.hL), hR = sub(this.hR);
+        const kL = sub(this.kL), kR = sub(this.kR);
+
+        const ended = this.player.renderBlock(dL, dR);
+
+        const targetReverb = parameters.reverb[0];
+        const targetBass = parameters.bass[0];
+        const targetHf = parameters.hfSmooth[0];
+        const targetVol = parameters.volGain[0];
+
+        this.bassSmooth += this.paramCoef * (targetBass - this.bassSmooth);
+        this.volSmooth += this.paramCoef * (targetVol - this.volSmooth);
+        const effBass = this.bassSmooth;
+
+        if (effBass <= 0.0004 && targetBass <= 0.0004) {
+          bL.set(dL);
+          bR.set(dR);
+        } else {
+          const mudDb = -2.5 * effBass;
+          if (Math.abs(mudDb - this.lastMudDb) > 0.02) {
+            this.lastMudDb = mudDb;
+            this.mainMud.setCoeffs('peaking', 260.0, 1.4, mudDb, this.sr);
+          }
+          const xoBlend = effBass < 0.05 ? (effBass / 0.05) : 1.0;
+          for (let i = 0; i < len; i++) {
+            const fL = this.mainMud.procL(this.mainHpf.procL(dL[i]));
+            const fR = this.mainMud.procR(this.mainHpf.procR(dR[i]));
+            mL[i] = dL[i] + (fL - dL[i]) * xoBlend;
+            mR[i] = dR[i] + (fR - dR[i]) * xoBlend;
+          }
+          this.bassCore.processBlock(mL, mR, bL, bR, effBass);
+
+          const subDriveGain = 1.25 * Math.pow(effBass, 0.88);
+          for (let i = 0; i < len; i++) {
+            pL[i] = this.subLp2.procL(this.subLp1.procL(dL[i]));
+            pR[i] = this.subLp2.procR(this.subLp1.procR(dR[i]));
+          }
+          this.subSynth.processBlock(pL, pR, yL, yR, effBass);
+          this.subComp.processBlock(yL, yR, cL, cR);
+          for (let i = 0; i < len; i++) {
+            bL[i] += cL[i] * subDriveGain;
+            bR[i] += cR[i] * subDriveGain;
+          }
+        }
+
+        this.reverb.processBlock(bL, bR, rL, rR, targetReverb, 0.35, 26, null, null);
+        this.hfSmooth.processBlock(rL, rR, hL, hR, targetHf, targetReverb);
+
+        const gStage = this.volSmooth * 2.0;
+        for (let i = 0; i < len; i++) {
+          hL[i] = softBusGuardSample(hL[i] * gStage);
+          hR[i] = softBusGuardSample(hR[i] * gStage);
+        }
+        this.masterComp.processBlock(hL, hR, kL, kR);
+        this.limiter.processBlock(kL, kR, out[0], out[1], 1.0, 0.95);
+
+        for (let i = 0; i < len; i++) {
+          this.procLufs.pushSample(out[0][i] * 0.95, out[1][i] * 0.95);
+        }
+
+        this.reportCount += len;
         if (ended) {
           this.port.postMessage({ type: 'ended' });
         } else if (this.reportCount >= this.reportInterval) {
           this.reportCount = 0;
-          this.port.postMessage({ type: 'pos', pos: this.core.readPos });
-        }
-        return true;
-      }
-    }
-    registerProcessor('simple-player', SimplePlayerWorklet);
-  `], { type: 'application/javascript' }));
-
-  const BASS_WORKLET_URL = URL.createObjectURL(new Blob([`
-    ${AIRY_BASS_CORE_SRC}
-    class AiryBassAddonWorklet extends AudioWorkletProcessor {
-      static get parameterDescriptors() {
-        return [{ name: 'amount', defaultValue: 0, minValue: 0, maxValue: 1, automationRate: 'k-rate' }];
-      }
-      constructor() {
-        super();
-        this.core = new AiryBassAddonCore(sampleRate);
-      }
-      process(inputs, outputs, parameters) {
-        const inp = inputs[0];
-        const out = outputs[0];
-        if (!out || out.length < 2) return true;
-        if (!inp || inp.length === 0) {
-          out[0].fill(0); out[1].fill(0);
-          return true;
-        }
-        const inL = inp[0];
-        const inR = inp[1] || inp[0];
-        this.core.processBlock(inL, inR, out[0], out[1], parameters.amount[0]);
-        return true;
-      }
-    }
-    registerProcessor('airy-bass-addon', AiryBassAddonWorklet);
-  `], { type: 'application/javascript' }));
-
-  const VELVET_SUB_WORKLET_URL = URL.createObjectURL(new Blob([`
-    ${VELVET_SUB_SYNTH_CORE_SRC}
-    class VelvetSubSynthWorklet extends AudioWorkletProcessor {
-      static get parameterDescriptors() {
-        return [{ name: 'amount', defaultValue: 0, minValue: 0, maxValue: 1, automationRate: 'k-rate' }];
-      }
-      constructor() {
-        super();
-        this.core = new VelvetSubSynthCore(sampleRate);
-      }
-      process(inputs, outputs, parameters) {
-        const inp = inputs[0];
-        const out = outputs[0];
-        if (!out || out.length < 2) return true;
-        if (!inp || inp.length === 0) {
-          out[0].fill(0); out[1].fill(0);
-          return true;
-        }
-        const inL = inp[0];
-        const inR = inp[1] || inp[0];
-        this.core.processBlock(inL, inR, out[0], out[1], parameters.amount[0]);
-        return true;
-      }
-    }
-    registerProcessor('velvet-sub-synth', VelvetSubSynthWorklet);
-  `], { type: 'application/javascript' }));
-
-  const REVERB_WORKLET_URL = URL.createObjectURL(new Blob([`
-    ${DATTORRO_CORE_SRC}
-    class Dattorro3DLoFiWorklet extends AudioWorkletProcessor {
-      static get parameterDescriptors() {
-        return [{ name: 'mix', defaultValue: 0, minValue: 0, maxValue: 1, automationRate: 'k-rate' }];
-      }
-      constructor() {
-        super();
-        this.core = new Dattorro3DLoFiCore(sampleRate);
-        this.core.setProfile('lofi');
-      }
-      process(inputs, outputs, parameters) {
-        const inp = inputs[0];
-        const out = outputs[0];
-        if (!out || out.length < 2) return true;
-        if (!inp || inp.length === 0) {
-          out[0].fill(0); out[1].fill(0);
-          return true;
-        }
-        const inL = inp[0], inR = inp[1] || inp[0];
-        this.core.processBlock(inL, inR, out[0], out[1], parameters.mix[0], 0.35, 26, null, null);
-        return true;
-      }
-    }
-    registerProcessor('dattorro-3d-lofi-reverb', Dattorro3DLoFiWorklet);
-  `], { type: 'application/javascript' }));
-
-  const HF_SMOOTH_WORKLET_URL = URL.createObjectURL(new Blob([`
-    ${HF_SMOOTHNESS_CORE_SRC}
-    class HighFreqSmoothnessWorklet extends AudioWorkletProcessor {
-      static get parameterDescriptors() {
-        return [
-          { name: 'amount', defaultValue: 0, minValue: 0, maxValue: 1, automationRate: 'k-rate' },
-          { name: 'reverbMix', defaultValue: 0, minValue: 0, maxValue: 1, automationRate: 'k-rate' }
-        ];
-      }
-      constructor() {
-        super();
-        this.core = new HighFreqSmoothnessCore(sampleRate);
-      }
-      process(inputs, outputs, parameters) {
-        const inp = inputs[0];
-        const out = outputs[0];
-        if (!out || out.length < 2) return true;
-        if (!inp || inp.length === 0) {
-          out[0].fill(0); out[1].fill(0);
-          return true;
-        }
-        const inL = inp[0];
-        const inR = inp[1] || inp[0];
-        this.core.processBlock(inL, inR, out[0], out[1], parameters.amount[0], parameters.reverbMix[0]);
-        return true;
-      }
-    }
-    registerProcessor('hf-smoothness-processor', HighFreqSmoothnessWorklet);
-  `], { type: 'application/javascript' }));
-
-  const LIMITER_WORKLET_URL = URL.createObjectURL(new Blob([`
-    ${LIMITER_CORE_SRC}
-    ${BS1770_CORE_SRC}
-    class LookaheadLimiterWorklet extends AudioWorkletProcessor {
-      static get parameterDescriptors() {
-        return [{ name: 'volume', defaultValue: 1.0, minValue: 0.0, maxValue: 2.5, automationRate: 'k-rate' }];
-      }
-      constructor() {
-        super();
-        this.core = new LookaheadLimiterCore(sampleRate);
-        this.procLufs = new BS1770LoudnessCore(sampleRate);
-        this.procTmpL = new Float32Array(256);
-        this.procTmpR = new Float32Array(256);
-        this.meterInterval = Math.max(256, Math.round(sampleRate / 24));
-        this.meterCount = 0;
-      }
-      process(inputs, outputs, parameters) {
-        const inp = inputs[0];
-        const out = outputs[0];
-        if (!out || out.length < 2) return true;
-        if (!inp || inp.length === 0) {
-          out[0].fill(0); out[1].fill(0);
-          return true;
-        }
-        const len = out[0].length;
-        const pL = len <= this.procTmpL.length ? this.procTmpL.subarray(0, len) : (this.procTmpL = new Float32Array(len));
-        const pR = len <= this.procTmpR.length ? this.procTmpR.subarray(0, len) : (this.procTmpR = new Float32Array(len));
-        const inL = inp[0], inR = inp[1] || inp[0];
-        this.core.processBlock(inL, inR, pL, pR, parameters.volume[0], 0.95);
-
-        for (let i = 0; i < len; i++) {
-          out[0][i] = pL[i];
-          out[1][i] = pR[i];
-          this.procLufs.pushSample(pL[i] * 0.95, pR[i] * 0.95);
+          this.port.postMessage({ type: 'pos', pos: this.player.readPos });
         }
 
         this.meterCount += len;
         if (this.meterCount >= this.meterInterval) {
           this.meterCount = 0;
-          const grDb = this.core.minGain < 0.999 ? 20.0 * Math.log10(this.core.minGain) : 0.0;
+          const limGrDb = this.limiter.minGain < 0.999 ? 20.0 * Math.log10(this.limiter.minGain) : 0.0;
           this.port.postMessage({
-            peakL: this.core.peakL,
-            peakR: this.core.peakR,
-            grDb,
+            type: 'meter',
+            peakL: this.limiter.peakL,
+            peakR: this.limiter.peakR,
+            grDb: this.masterComp.minGrDb + limGrDb,
             shortTermLufs: this.procLufs.shortTermLufs
           });
-          this.core.peakL = 0;
-          this.core.peakR = 0;
-          this.core.minGain = 1.0;
+          this.limiter.peakL = 0;
+          this.limiter.peakR = 0;
+          this.limiter.minGain = 1.0;
         }
         return true;
       }
     }
-    registerProcessor('lookahead-limiter', LookaheadLimiterWorklet);
+    registerProcessor('studio-dsp-processor', StudioDspWorklet);
   `], { type: 'application/javascript' }));
 
   // =========================================================================
@@ -1571,23 +1545,7 @@
   // Audio Graph Nodes
   let audioCtx = null;
   let decodedBuffer = null;
-  let playerNode = null;
-  let bassNode = null;
-  let velvetSubNode = null;
-  let mainHpf24 = null;
-  let mainMudEq260 = null;
-  let mainAlignDelay = null;
-  let subLpf1 = null;
-  let subLpf2 = null;
-  let subPunchComp = null;
-  let subWetGain = null;
-  let bassSumBus = null;
-  let reverbNode = null;
-  let hfSmoothNode = null;
-  let masterVolGain = null;
-  let busGuardNode = null;
-  let masterCompNode = null;
-  let limiterNode = null;
+  let studioNode = null;
   let masterFinalGain = null;
   let analyserFFT = null;
   let isExporting = false;
@@ -1683,12 +1641,12 @@
   }
 
   // =========================================================================
-  // 5. INITIALIZE AUDIO GRAPH (AUDIOWORKLET + PARALLEL NATIVE WEB AUDIO)
+  // 5. INITIALIZE AUDIO GRAPH (UNIFIED AUDIOWORKLET + FALLBACK NATIVE GRAPH)
   // =========================================================================
   async function ensureAudioGraph(resumeIfNeeded = false) {
     if (!audioCtx) {
       const AC = window.AudioContext || window.webkitAudioContext;
-      audioCtx = new AC({ latencyHint: 'interactive' });
+      audioCtx = new AC({ latencyHint: 'playback' });
       state.sampleRate = audioCtx.sampleRate;
     }
     if (resumeIfNeeded && (audioCtx.state === 'suspended' || audioCtx.state === 'interrupted')) {
@@ -1706,23 +1664,19 @@
 
     try {
       if (!audioCtx.audioWorklet) throw new Error('AudioWorklet unavailable');
-      await Promise.all([
-        audioCtx.audioWorklet.addModule(PLAYER_WORKLET_URL),
-        audioCtx.audioWorklet.addModule(BASS_WORKLET_URL),
-        audioCtx.audioWorklet.addModule(VELVET_SUB_WORKLET_URL),
-        audioCtx.audioWorklet.addModule(REVERB_WORKLET_URL),
-        audioCtx.audioWorklet.addModule(HF_SMOOTH_WORKLET_URL),
-        audioCtx.audioWorklet.addModule(LIMITER_WORKLET_URL),
-      ]);
+      await audioCtx.audioWorklet.addModule(STUDIO_DSP_WORKLET_URL);
 
-      playerNode = new AudioWorkletNode(audioCtx, 'simple-player', {
+      studioNode = new AudioWorkletNode(audioCtx, 'studio-dsp-processor', {
         numberOfInputs: 0,
         numberOfOutputs: 1,
         outputChannelCount: [2]
       });
-      playerNode.port.onmessage = (e) => {
+      studioNode.port.onmessage = (e) => {
         const d = e.data;
-        if (d.type === 'pos' && !isScrubbing) {
+        if (!d) return;
+        if (d.type === 'meter') {
+          liveMeter = d;
+        } else if (d.type === 'pos' && !isScrubbing) {
           state.currentSample = d.pos;
           saveTabUiState(false);
         } else if (d.type === 'ended') {
@@ -1733,124 +1687,10 @@
         }
       };
 
-      // Stage 1: Parallel Velvet Sub-Bass System (Main Path + Sub-Processing Path)
-      mainHpf24 = audioCtx.createBiquadFilter();
-      mainHpf24.type = 'highpass';
-      mainHpf24.frequency.value = 24.0;
-      mainHpf24.Q.value = 0.707;
-
-      mainMudEq260 = audioCtx.createBiquadFilter();
-      mainMudEq260.type = 'peaking';
-      mainMudEq260.frequency.value = 260.0;
-      mainMudEq260.Q.value = 1.4;
-      mainMudEq260.gain.value = 0.0;
-
-      bassNode = new AudioWorkletNode(audioCtx, 'airy-bass-addon', {
-        numberOfInputs: 1,
-        numberOfOutputs: 1,
-        outputChannelCount: [2]
-      });
-
-      mainAlignDelay = audioCtx.createDelay(0.05);
-      mainAlignDelay.delayTime.value = 0.006;
-
-      subLpf1 = audioCtx.createBiquadFilter();
-      subLpf1.type = 'lowpass';
-      subLpf1.frequency.value = 95.0;
-      subLpf1.Q.value = 0.707;
-
-      subLpf2 = audioCtx.createBiquadFilter();
-      subLpf2.type = 'lowpass';
-      subLpf2.frequency.value = 95.0;
-      subLpf2.Q.value = 0.707;
-
-      velvetSubNode = new AudioWorkletNode(audioCtx, 'velvet-sub-synth', {
-        numberOfInputs: 1,
-        numberOfOutputs: 1,
-        outputChannelCount: [2]
-      });
-
-      subPunchComp = audioCtx.createDynamicsCompressor();
-      subPunchComp.threshold.value = -24.0;
-      subPunchComp.knee.value = 12.0;
-      subPunchComp.ratio.value = 4.0;
-      subPunchComp.attack.value = 0.015;
-      subPunchComp.release.value = 0.08;
-
-      subWetGain = audioCtx.createGain();
-      subWetGain.gain.value = 0.0;
-
-      bassSumBus = audioCtx.createGain();
-      bassSumBus.gain.value = 1.0;
-
-      // Stage 2: 3D Dattorro Spatial Reverb (Combined Warm Lo-Fi)
-      reverbNode = new AudioWorkletNode(audioCtx, 'dattorro-3d-lofi-reverb', {
-        numberOfInputs: 1,
-        numberOfOutputs: 1,
-        outputChannelCount: [2]
-      });
-
-      // Stage 3: Adaptive High-Frequency Smoothness (post-reverb)
-      hfSmoothNode = new AudioWorkletNode(audioCtx, 'hf-smoothness-processor', {
-        numberOfInputs: 1,
-        numberOfOutputs: 1,
-        outputChannelCount: [2]
-      });
-
-      // Stage 4: Headroom Restore (*2.0) + Track Volume -> Soft Guard -> 20:1 Comp -> 2x Limiter
-      masterVolGain = audioCtx.createGain();
-      masterVolGain.gain.value = 2.0;
-
-      busGuardNode = audioCtx.createWaveShaper();
-      const curveLen = 8193;
-      const guardCurve = new Float32Array(curveLen);
-      for (let i = 0; i < curveLen; i++) {
-        const x = ((i / (curveLen - 1)) * 2.0 - 1.0) * 4.0;
-        guardCurve[i] = softBusGuardSample(x);
-      }
-      const busGuardPre = audioCtx.createGain();
-      busGuardPre.gain.value = 0.25;
-      busGuardNode.curve = guardCurve;
-      busGuardNode.oversample = '2x';
-
-      masterCompNode = audioCtx.createDynamicsCompressor();
-      masterCompNode.threshold.value = -1.5;
-      masterCompNode.knee.value = 0.0;
-      masterCompNode.ratio.value = 20.0;
-      masterCompNode.attack.value = 0.001;
-      masterCompNode.release.value = 0.05;
-
-      limiterNode = new AudioWorkletNode(audioCtx, 'lookahead-limiter', {
-        numberOfInputs: 1,
-        numberOfOutputs: 1,
-        outputChannelCount: [2]
-      });
-      limiterNode.port.onmessage = (e) => { liveMeter = e.data; };
-
       masterFinalGain = audioCtx.createGain();
       masterFinalGain.gain.value = 0.95;
 
-      playerNode.connect(mainHpf24);
-      mainHpf24.connect(mainMudEq260);
-      mainMudEq260.connect(bassNode);
-      bassNode.connect(mainAlignDelay);
-      mainAlignDelay.connect(bassSumBus);
-
-      playerNode.connect(subLpf1);
-      subLpf1.connect(subLpf2);
-      subLpf2.connect(velvetSubNode);
-      velvetSubNode.connect(subPunchComp);
-      subPunchComp.connect(subWetGain);
-      subWetGain.connect(bassSumBus);
-
-      bassSumBus.connect(reverbNode);
-      reverbNode.connect(hfSmoothNode);
-      hfSmoothNode.connect(masterVolGain);
-      masterVolGain.connect(busGuardPre);
-      busGuardPre.connect(busGuardNode);
-      busGuardNode.connect(masterCompNode);
-      masterCompNode.connect(limiterNode);
-      limiterNode.connect(masterFinalGain);
+      studioNode.connect(masterFinalGain);
       masterFinalGain.connect(analyserFFT);
       analyserFFT.connect(audioCtx.destination);
 
@@ -1889,11 +1729,11 @@
 
       fbVolGain = audioCtx.createGain();
       fbCompressor = audioCtx.createDynamicsCompressor();
-      fbCompressor.threshold.value = -1.5;
-      fbCompressor.knee.value = 0;
-      fbCompressor.ratio.value = 20;
-      fbCompressor.attack.value = 0.001;
-      fbCompressor.release.value = 0.05;
+      fbCompressor.threshold.value = -2.0;
+      fbCompressor.knee.value = 6.0;
+      fbCompressor.ratio.value = 4.0;
+      fbCompressor.attack.value = 0.005;
+      fbCompressor.release.value = 0.12;
 
       fbFinalGain = audioCtx.createGain();
       fbFinalGain.gain.value = 0.95;
@@ -2103,13 +1943,9 @@
     const tc = immediate ? 0.002 : 0.030;
     const effBass = Math.max(0, Math.min(100, state.bass)) / 100.0;
     const mudCutDb = -2.5 * effBass;
-    const subDriveGain = 1.25 * Math.pow(effBass, 0.88);
 
-    if (bassNode && velvetSubNode && subWetGain && mainMudEq260) {
-      bassNode.parameters.get('amount').setTargetAtTime(effBass, now, tc);
-      velvetSubNode.parameters.get('amount').setTargetAtTime(effBass, now, tc);
-      subWetGain.gain.setTargetAtTime(subDriveGain, now, tc);
-      mainMudEq260.gain.setTargetAtTime(mudCutDb, now, tc);
+    if (studioNode) {
+      studioNode.parameters.get('bass').setTargetAtTime(effBass, now, tc);
     } else if (fbBassGain && fbMainMudEq260) {
       fbBassGain.gain.setTargetAtTime(1.55 * Math.pow(effBass, 0.88), now, tc);
       fbMainMudEq260.gain.setTargetAtTime(mudCutDb, now, tc);
@@ -2133,36 +1969,30 @@
     const now = audioCtx.currentTime;
     const tc = immediate ? 0.002 : 0.030;
 
-    if (playerNode) {
-      playerNode.port.postMessage({ type: 'params', loop: state.loop });
+    const mix = state.reverb / 100.0;
+    const smoothAmt = state.hfSmooth / 100.0;
+    const volGain = volumeToGain(state.volume);
+
+    if (studioNode) {
+      studioNode.port.postMessage({ type: 'params', loop: state.loop });
+      studioNode.parameters.get('reverb').setTargetAtTime(mix, now, tc);
+      studioNode.parameters.get('hfSmooth').setTargetAtTime(smoothAmt, now, tc);
+      studioNode.parameters.get('volGain').setTargetAtTime(volGain, now, tc);
+    } else {
+      if (fbWetGain && fbDryGain) {
+        fbWetGain.gain.setTargetAtTime(Math.pow(mix, 0.82) * 1.1, now, tc);
+        fbDryGain.gain.setTargetAtTime(1.0 - 0.35 * mix * mix, now, tc);
+      }
+      if (fbHfPresEq && fbHfSibEq) {
+        fbHfPresEq.gain.setTargetAtTime(-4.5 * smoothAmt, now, tc);
+        fbHfSibEq.gain.setTargetAtTime(-6.0 * smoothAmt, now, tc);
+      }
+      if (fbVolGain) {
+        fbVolGain.gain.setTargetAtTime(volGain, now, tc);
+      }
     }
 
     applyBassDSP(immediate);
-
-    const mix = state.reverb / 100.0;
-    if (reverbNode) {
-      reverbNode.parameters.get('mix').setTargetAtTime(mix, now, tc);
-    } else if (fbWetGain && fbDryGain) {
-      fbWetGain.gain.setTargetAtTime(Math.pow(mix, 0.82) * 1.1, now, tc);
-      fbDryGain.gain.setTargetAtTime(1.0 - 0.35 * mix * mix, now, tc);
-    }
-
-    const smoothAmt = state.hfSmooth / 100.0;
-    if (hfSmoothNode) {
-      hfSmoothNode.parameters.get('amount').setTargetAtTime(smoothAmt, now, tc);
-      hfSmoothNode.parameters.get('reverbMix').setTargetAtTime(mix, now, tc);
-    } else if (fbHfPresEq && fbHfSibEq) {
-      fbHfPresEq.gain.setTargetAtTime(-4.5 * smoothAmt, now, tc);
-      fbHfSibEq.gain.setTargetAtTime(-6.0 * smoothAmt, now, tc);
-    }
-
-    const volGain = volumeToGain(state.volume);
-    if (masterVolGain && limiterNode) {
-      masterVolGain.gain.setTargetAtTime(volGain * 2.0, now, tc);
-      limiterNode.parameters.get('volume').setTargetAtTime(1.0, now, tc);
-    } else if (fbVolGain) {
-      fbVolGain.gain.setTargetAtTime(volGain, now, tc);
-    }
   }
 
   window.InfiniteAudioLabs = {
@@ -2197,8 +2027,8 @@
     state.currentSample = pos;
     state.isPlaying = true;
 
-    if (playerNode) {
-      playerNode.port.postMessage({ type: 'play', pos });
+    if (studioNode) {
+      studioNode.port.postMessage({ type: 'play', pos });
     } else {
       stopFallback();
       fbStartCtxTime = audioCtx.currentTime;
@@ -2228,8 +2058,8 @@
 
   function pausePlayback() {
     if (!state.isPlaying) return;
-    if (playerNode) {
-      playerNode.port.postMessage({ type: 'pause' });
+    if (studioNode) {
+      studioNode.port.postMessage({ type: 'pause' });
     } else if (fbSource && decodedBuffer) {
       const elapsed = audioCtx.currentTime - fbStartCtxTime;
       const sec = (fbStartOffset + elapsed) % decodedBuffer.duration;
@@ -2247,8 +2077,8 @@
     const targetSample = Math.floor(clamped * decodedBuffer.length);
     state.currentSample = targetSample;
     saveTabUiState(true);
-    if (playerNode) {
-      playerNode.port.postMessage({ type: 'seek', pos: targetSample });
+    if (studioNode) {
+      studioNode.port.postMessage({ type: 'seek', pos: targetSample });
     } else if (state.isPlaying) {
       startPlayback(targetSample);
     }
@@ -2260,8 +2090,8 @@
     const nextSample = Math.max(0, Math.min(decodedBuffer.length - 1, state.currentSample + deltaSamples));
     state.currentSample = nextSample;
     saveTabUiState(true);
-    if (playerNode) {
-      playerNode.port.postMessage({ type: 'seek', pos: nextSample });
+    if (studioNode) {
+      studioNode.port.postMessage({ type: 'seek', pos: nextSample });
     } else if (state.isPlaying) {
       startPlayback(nextSample);
     }
@@ -2283,15 +2113,15 @@
     const left = buffer.getChannelData(0);
     const right = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : left;
 
-    if (playerNode) {
+    if (studioNode) {
       const leftCopy = new Float32Array(left);
       const rightCopy = new Float32Array(right);
-      playerNode.port.postMessage(
+      studioNode.port.postMessage(
         { type: 'load', left: leftCopy, right: rightCopy },
         [leftCopy.buffer, rightCopy.buffer]
       );
       if (state.currentSample > 0) {
-        playerNode.port.postMessage({ type: 'seek', pos: state.currentSample });
+        studioNode.port.postMessage({ type: 'seek', pos: state.currentSample });
       }
     }
 
@@ -2676,9 +2506,7 @@
     if (state.isPlaying) {
       const pL = liveMeter.peakL || 0;
       const pR = liveMeter.peakR || 0;
-      const compGr = masterCompNode ? Math.min(0, masterCompNode.reduction || 0) : 0;
-      const limGr = liveMeter.grDb || 0;
-      const totalGr = compGr + limGr;
+      const totalGr = liveMeter.grDb || 0;
 
       el.meterL.style.transform = `scaleX(${Math.min(1, Math.max(0, pL)).toFixed(4)})`;
       el.meterR.style.transform = `scaleX(${Math.min(1, Math.max(0, pR)).toFixed(4)})`;
@@ -2784,7 +2612,7 @@
     hfSmooth.amtSmooth = smoothAmt;
     hfSmooth.revSmooth = reverbMix;
 
-    const masterComp = new SoftKneeCompressorCore(sr, -1.5, 0.0, 20.0, 0.001, 0.05);
+    const masterComp = new SoftKneeCompressorCore(sr, -2.0, 6.0, 4.0, 0.005, 0.120);
     const limiter = new LookaheadLimiterCore(sr, 0.985);
     limiter.volSmooth = 1.0;
 
@@ -2813,13 +2641,19 @@
 
       player.renderBlock(dL, dR);
 
-      for (let i = 0; i < count; i++) {
-        mL[i] = mainMud.procL(mainHpf.procL(dL[i]));
-        mR[i] = mainMud.procR(mainHpf.procR(dR[i]));
-      }
-      bassCore.processBlock(mL, mR, bL, bR, effBass);
+      if (effBass <= 0.0004) {
+        bL.set(dL);
+        bR.set(dR);
+      } else {
+        const xoBlend = effBass < 0.05 ? (effBass / 0.05) : 1.0;
+        for (let i = 0; i < count; i++) {
+          const fL = mainMud.procL(mainHpf.procL(dL[i]));
+          const fR = mainMud.procR(mainHpf.procR(dR[i]));
+          mL[i] = dL[i] + (fL - dL[i]) * xoBlend;
+          mR[i] = dR[i] + (fR - dR[i]) * xoBlend;
+        }
+        bassCore.processBlock(mL, mR, bL, bR, effBass);
 
-      if (effBass > 0.0005) {
         for (let i = 0; i < count; i++) {
           pL[i] = subLp2.procL(subLp1.procL(dL[i]));
           pR[i] = subLp2.procR(subLp1.procR(dR[i]));
